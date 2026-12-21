@@ -1,0 +1,18 @@
+[Unit]
+Description=ClawZero OpenClaw Companion Node Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+Group=pi
+SupplementaryGroups=video i2c input audio
+ExecStart=/usr/share/APPLaunch/bin/clawzero-daemon
+WorkingDirectory=/usr/share/APPLaunch
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

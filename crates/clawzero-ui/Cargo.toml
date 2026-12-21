@@ -1,0 +1,21 @@
+[package]
+name = "clawzero-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "320x170 embedded-graphics Launcher UI for ClawZero on M5Stack Cardputer Zero"
+
+[features]
+default = ["sim"]
+sim = []
+device = ["dep:framebuffer", "dep:evdev"]
+
+[dependencies]
+clawzero-common.workspace = true
+embedded-graphics.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = { version = "0.12", optional = true }
+framebuffer = { version = "0.3", optional = true }

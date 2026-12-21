@@ -1,0 +1,15 @@
+[package]
+name = "clawzero-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Shared configuration, IPC types, and OpenClaw protocol models for ClawZero"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

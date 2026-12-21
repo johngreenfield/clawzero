@@ -1,0 +1,99 @@
+name: Build ARM64 DEB
+
+on:
+  push:
+    branches: [main, "**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, Clippy & Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+  package-arm64:
+    name: Cross-compile & Package arm64 .deb
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout CardputerZero/AppBuilder
+        uses: actions/checkout@v4
+        with:
+          repository: CardputerZero/AppBuilder
+          path: .appbuilder
+
+      - name: Install ARM64 cross-compiler & packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            dpkg-dev \
+            fakeroot \
+            python3
+
+      - name: Install Rust toolchain (aarch64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package .deb via AppBuilder
+        env:
+          CARGO_BUILD_TARGET: aarch64-unknown-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          chmod +x packaging/build.sh packaging/stage.sh packaging/postinst packaging/prerm
+          .appbuilder/scripts/pack-deb.sh . --output-dir dist
+
+      - name: Verify AppStore preflight rules (.desktop & no root service)
+        run: |
+          DEB_FILE="$(ls dist/*.deb | head -n 1)"
+          PYTHONPATH=.appbuilder/scripts python3 - "$DEB_FILE" <<'PY'
+          import sys
+          from czdev import publish
+
+          deb_path = sys.argv[1]
+          assert publish.check_desktop(deb_path), "Missing .desktop entry in .deb"
+          root_services = publish.find_root_services(deb_path)
+          assert not root_services, f"Root systemd services detected: {root_services}"
+          meta = publish.extract_metadata(deb_path)
+          assert publish.is_valid_package_name(meta["package"]), f"Invalid package name: {meta['package']}"
+          print(f"Preflight OK: {meta['package']} {meta['version']} ({meta['architecture']})")
+          PY
+
+      - name: Upload arm64 .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clawzero-arm64-deb
+          path: dist/*.deb
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if command -v systemctl >/dev/null 2>&1 && [ -f "/lib/systemd/system/clawzero-daemon.service" ]; then
+    systemctl daemon-reload || true
+    systemctl enable clawzero-daemon.service || true
+    systemctl restart clawzero-daemon.service || true
+fi
+
+exit 0

@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+
+if command -v systemctl >/dev/null 2>&1 && [ -f "/lib/systemd/system/clawzero-daemon.service" ]; then
+    systemctl stop clawzero-daemon.service || true
+    systemctl disable clawzero-daemon.service || true
+fi
+
+exit 0

@@ -1,0 +1,36 @@
+{
+  "package_name": "clawzero",
+  "version": "0.1.0",
+  "app_name": "ClawZero",
+  "bin_name": "clawzero-ui",
+  "description": "OpenClaw companion node daemon and 320x170 Launcher UI for M5Stack Cardputer Zero",
+  "store": {
+    "summary": "OpenClaw companion node and 320x170 Launcher UI for Cardputer Zero",
+    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node. It bundles a non-root background node daemon (device.info, device.status, and opt-in camera.snap) with a fast 320x170 Launcher UI for status, QR/mDNS/manual pairing, and capability controls.",
+    "categories": [
+      "AI",
+      "Hardware & IoT"
+    ],
+    "screenshots": [
+      "screenshots/status.png"
+    ],
+    "icon": "packaging/icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/johngreenfield/clawzero",
+    "author": {
+      "github": "johngreenfield",
+      "display_name": "John Greenfield"
+    },
+    "share_code": "CLWZ",
+    "permissions": {
+      "camera": true,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": true,
+      "external_display": false
+    },
+    "locales": {}
+  }
+}
