@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,10 +41,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Checkout CardputerZero/AppBuilder
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: CardputerZero/AppBuilder
           path: .appbuilder
@@ -54,6 +54,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
             dpkg-dev \
             fakeroot \
             python3

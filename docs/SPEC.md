@@ -114,6 +114,20 @@ ClawZero is organized as a 3-crate Cargo workspace compiling cleanly on both **W
 
 ---
 
-## 3. OpenClaw Protocol & Hardware Notes
+## 3. Verified Cardputer Zero Hardware & OS Environment
 
-*(To be expanded in `CZ-3`, `CZ-4`, and hardware-integration issues after inspecting upstream OpenClaw Gateway WS v4 `packages/gateway-protocol/src/schema.ts` and verifying on-device sysfs paths.)*
+Verified directly on a physical M5Stack Cardputer Zero (Raspberry Pi CM0, `aarch64` Debian):
+
+| Subsystem | Verified Path / Value | Notes |
+|---|---|---|
+| **User account** | Chosen at first boot (e.g., `john`, **not** hardcoded `pi`) | Do not assume a `pi` user exists on-device; `clawzero-daemon.service` should use a dedicated non-root system user (e.g., `clawzero` created in `postinst`) or `DynamicUser=yes` rather than hardcoding `pi`. |
+| **Hardware groups** | `video`, `audio`, `i2c`, `input`, `render`, `gpio`, `spi` | Available standard Linux groups for granting non-root hardware access to the daemon and UI. |
+| **Framebuffer** | `/dev/fb0` (`root:video`, mode `0660`), symlinked at `/dev/fb_lcd -> fb0` | Requires membership in the `video` group; 320×170 ST7789V RGB565 panel. |
+| **Battery gauge sysfs** | `/sys/class/power_supply/bq27220-0` | BQ27220YZFR fuel gauge; auto-detect by matching `bq27220` / battery class properties under `/sys/class/power_supply/` with config override support. |
+| **Camera CLI** | `/usr/bin/rpicam-still` | Invoked as a subprocess with strict timeout and bounded resolution/JPEG quality for opt-in `camera.snap` (no `libcamera` C FFI). |
+
+---
+
+## 4. OpenClaw Protocol Notes
+
+*(To be expanded in `CZ-3` and `CZ-4` after inspecting upstream OpenClaw Gateway WS v4 `packages/gateway-protocol/src/schema.ts` and `connect.challenge` signing specification.)*
