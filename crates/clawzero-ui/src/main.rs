@@ -1,3 +1,4 @@
+use clawzero_common::ipc_client::IpcClient;
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
     mono_font::{ascii::FONT_6X10, MonoTextStyle},
@@ -86,7 +87,37 @@ fn backend_name() -> &'static str {
     "simulator"
 }
 
-fn main() {
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(flag) = args.get(1).map(String::as_str) {
+        let client = IpcClient::from_env();
+        match flag {
+            "--ping" => match client.ping().await {
+                Ok(()) => {
+                    println!("pong ({})", client.endpoint());
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC ping failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--status" => match client.status().await {
+                Ok(status) => {
+                    let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+                    println!("{pretty}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC status failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            _ => {}
+        }
+    }
+
     let mut surface = MemorySurface::new(DISPLAY_WIDTH, DISPLAY_HEIGHT);
     let _ = render_splash(&mut surface);
     println!(

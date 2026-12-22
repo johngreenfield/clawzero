@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
 
+if ! id -u clawzero >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin clawzero
+fi
+
 if command -v systemctl >/dev/null 2>&1 && [ -f "/lib/systemd/system/clawzero-daemon.service" ]; then
     systemctl daemon-reload || true
     systemctl enable clawzero-daemon.service || true

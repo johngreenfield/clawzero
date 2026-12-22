@@ -9,3 +9,5 @@ description = "Persistent non-root OpenClaw Gateway WS v4 node daemon for Cardpu
 
 [dependencies]
 clawzero-common.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

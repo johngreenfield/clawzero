@@ -1,0 +1,210 @@
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::time::timeout;
+
+use crate::error::ClawZeroError;
+use crate::ipc::{
+    Capability, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, MAX_IPC_LINE_BYTES,
+};
+
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Async JSON-lines IPC client for talking to `clawzero-daemon`.
+#[derive(Debug, Clone)]
+pub struct IpcClient {
+    endpoint: IpcEndpoint,
+    io_timeout: Duration,
+}
+
+impl IpcClient {
+    /// Create a client targeting the default environment-resolved endpoint.
+    pub fn from_env() -> Self {
+        Self::new(IpcEndpoint::from_env())
+    }
+
+    /// Create a client targeting an explicit [`IpcEndpoint`].
+    pub fn new(endpoint: IpcEndpoint) -> Self {
+        Self {
+            endpoint,
+            io_timeout: DEFAULT_IO_TIMEOUT,
+        }
+    }
+
+    /// Override the per-request I/O timeout.
+    pub fn with_timeout(mut self, io_timeout: Duration) -> Self {
+        self.io_timeout = io_timeout;
+        self
+    }
+
+    /// Return the configured IPC endpoint.
+    pub fn endpoint(&self) -> &IpcEndpoint {
+        &self.endpoint
+    }
+
+    /// Send a raw [`IpcRequest`] and return the decoded [`IpcResponse`].
+    pub async fn request(&self, req: &IpcRequest) -> Result<IpcResponse, ClawZeroError> {
+        timeout(self.io_timeout, self.request_inner(req))
+            .await
+            .map_err(|_| {
+                ClawZeroError::Ipc(format!(
+                    "IPC request to {} timed out after {:?}",
+                    self.endpoint, self.io_timeout
+                ))
+            })?
+    }
+
+    async fn request_inner(&self, req: &IpcRequest) -> Result<IpcResponse, ClawZeroError> {
+        #[cfg(target_os = "linux")]
+        {
+            let IpcEndpoint::Unix(ref path) = self.endpoint;
+            let stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+                ClawZeroError::Ipc(format!("failed to connect to {}: {e}", path.display()))
+            })?;
+            exchange_json_line(stream, req).await
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let IpcEndpoint::Tcp(ref addr) = self.endpoint;
+            let stream = tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|e| ClawZeroError::Ipc(format!("failed to connect to {addr}: {e}")))?;
+            exchange_json_line(stream, req).await
+        }
+    }
+
+    /// Send `ping` and verify `pong`.
+    pub async fn ping(&self) -> Result<(), ClawZeroError> {
+        match self.request(&IpcRequest::Ping).await? {
+            IpcResponse::Pong => Ok(()),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to ping: {other:?}"
+            ))),
+        }
+    }
+
+    /// Fetch the current [`NodeStatus`] snapshot from the daemon.
+    pub async fn status(&self) -> Result<NodeStatus, ClawZeroError> {
+        match self.request(&IpcRequest::Status).await? {
+            IpcResponse::Status(status) => Ok(status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to status: {other:?}"
+            ))),
+        }
+    }
+
+    /// Toggle a capability flag and return the updated [`NodeStatus`].
+    pub async fn set_capability(
+        &self,
+        capability: Capability,
+        enabled: bool,
+    ) -> Result<NodeStatus, ClawZeroError> {
+        match self
+            .request(&IpcRequest::SetCapability {
+                capability,
+                enabled,
+            })
+            .await?
+        {
+            IpcResponse::Status(status) => Ok(status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to set_capability: {other:?}"
+            ))),
+        }
+    }
+
+    /// Request Gateway pairing (stubbed until CZ-4).
+    pub async fn start_pairing(
+        &self,
+        gateway_url: Option<String>,
+    ) -> Result<IpcResponse, ClawZeroError> {
+        self.request(&IpcRequest::StartPairing { gateway_url })
+            .await
+    }
+
+    /// Request Gateway disconnection (stubbed until CZ-4).
+    pub async fn disconnect(&self) -> Result<IpcResponse, ClawZeroError> {
+        self.request(&IpcRequest::Disconnect).await
+    }
+}
+
+async fn exchange_json_line<S>(stream: S, req: &IpcRequest) -> Result<IpcResponse, ClawZeroError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut payload = serde_json::to_string(req)
+        .map_err(|e| ClawZeroError::Ipc(format!("failed to encode request: {e}")))?;
+    payload.push('\n');
+
+    let mut reader = BufReader::new(stream);
+    reader
+        .get_mut()
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(|e| ClawZeroError::Ipc(format!("failed to write request: {e}")))?;
+    reader
+        .get_mut()
+        .flush()
+        .await
+        .map_err(|e| ClawZeroError::Ipc(format!("failed to flush request: {e}")))?;
+
+    let mut line = Vec::new();
+    let n = read_bounded_line(&mut reader, &mut line, MAX_IPC_LINE_BYTES).await?;
+    if n == 0 {
+        return Err(ClawZeroError::Ipc(
+            "daemon closed IPC connection before responding".to_string(),
+        ));
+    }
+
+    let text = std::str::from_utf8(&line)
+        .map_err(|e| ClawZeroError::Ipc(format!("invalid UTF-8 in response: {e}")))?;
+    serde_json::from_str(text.trim_end())
+        .map_err(|e| ClawZeroError::Ipc(format!("failed to decode response: {e}")))
+}
+
+/// Read a single `\n`-delimited line while enforcing `max_bytes`.
+pub async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, ClawZeroError> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                return Err(ClawZeroError::Ipc(format!(
+                    "IPC frame exceeded {max_bytes} byte limit"
+                )));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(total);
+        }
+        let len = available.len();
+        if total + len > max_bytes {
+            return Err(ClawZeroError::Ipc(format!(
+                "IPC frame exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+        total += len;
+    }
+}

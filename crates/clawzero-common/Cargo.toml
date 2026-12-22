@@ -9,7 +9,6 @@ description = "Shared configuration, IPC types, and OpenClaw protocol models for
 
 [dependencies]
 serde.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

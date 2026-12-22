@@ -5,9 +5,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=pi
-Group=pi
-SupplementaryGroups=video i2c input audio
+User=clawzero
+Group=video
+SupplementaryGroups=i2c input audio
+RuntimeDirectory=clawzero
+RuntimeDirectoryMode=0750
+ConfigurationDirectory=clawzero
+ConfigurationDirectoryMode=0700
+StateDirectory=clawzero
+StateDirectoryMode=0700
 ExecStart=/usr/share/APPLaunch/bin/clawzero-daemon
 WorkingDirectory=/usr/share/APPLaunch
 Restart=on-failure

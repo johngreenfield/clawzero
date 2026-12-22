@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod ipc;
+pub mod ipc_client;
 
 /// Cardputer Zero ST7789V display width in pixels.
 pub const DISPLAY_WIDTH: u32 = 320;

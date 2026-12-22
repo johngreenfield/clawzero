@@ -1,0 +1,144 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use clawzero_common::ipc::{Capability, ConnectionState, IpcEndpoint, IpcResponse};
+use clawzero_common::ipc_client::IpcClient;
+use clawzero_daemon::{DaemonState, IpcServer};
+use tokio::sync::{watch, Mutex};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_test_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "clawzero-{prefix}-{}-{}",
+        std::process::id(),
+        TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn test_endpoint(dir: &std::path::Path) -> IpcEndpoint {
+    #[cfg(target_os = "linux")]
+    {
+        IpcEndpoint::unix(dir.join("ipc.sock"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        IpcEndpoint::tcp("127.0.0.1:0")
+    }
+}
+
+#[tokio::test]
+async fn ipc_round_trip_and_config_persistence_across_restarts() {
+    let dir = temp_test_dir("ipc-roundtrip");
+    let config_path = dir.join("config.json");
+    let endpoint_cfg = test_endpoint(&dir);
+
+    // --- First daemon instance ---
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone()).expect("load initial state"),
+    ));
+    let server = IpcServer::bind(&endpoint_cfg, Arc::clone(&state))
+        .await
+        .expect("bind first server");
+    let bound_ep = server.bound_endpoint();
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let IpcEndpoint::Unix(ref sock_path) = bound_ep;
+        let mode = std::fs::metadata(sock_path)
+            .expect("sock metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o660);
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let client = IpcClient::new(bound_ep.clone());
+
+    // 1. ping -> pong
+    client.ping().await.expect("ping should return pong");
+
+    // 2. status -> default capabilities (telemetry=true, camera=false)
+    let status = client.status().await.expect("initial status");
+    assert_eq!(status.daemon_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(status.connection_state, ConnectionState::Disconnected);
+    assert!(status.capabilities.telemetry_enabled);
+    assert!(!status.capabilities.camera_enabled);
+
+    // 3. set_capability -> enable camera and disable telemetry
+    let updated = client
+        .set_capability(Capability::Camera, true)
+        .await
+        .expect("enable camera");
+    assert!(updated.capabilities.camera_enabled);
+    assert!(updated.capabilities.telemetry_enabled);
+
+    let updated = client
+        .set_capability(Capability::Telemetry, false)
+        .await
+        .expect("disable telemetry");
+    assert!(updated.capabilities.camera_enabled);
+    assert!(!updated.capabilities.telemetry_enabled);
+
+    // 4. start_pairing and disconnect stubs
+    let pair_resp = client
+        .start_pairing(Some("wss://gateway.example.ts.net".to_string()))
+        .await
+        .expect("start_pairing stub");
+    assert!(matches!(pair_resp, IpcResponse::Ok { .. }));
+
+    let disc_resp = client.disconnect().await.expect("disconnect stub");
+    assert!(matches!(disc_resp, IpcResponse::Ok { .. }));
+
+    // 5. Shut down first daemon cleanly
+    let _ = shutdown_tx.send(true);
+    server_task
+        .await
+        .expect("server join")
+        .expect("clean shutdown");
+
+    #[cfg(target_os = "linux")]
+    {
+        let IpcEndpoint::Unix(ref sock_path) = bound_ep;
+        assert!(
+            !sock_path.exists(),
+            "Unix socket file must be removed on clean shutdown"
+        );
+    }
+
+    // --- Second daemon instance (simulated restart) ---
+    let state2 = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone()).expect("reload persisted state"),
+    ));
+    let server2 = IpcServer::bind(&endpoint_cfg, Arc::clone(&state2))
+        .await
+        .expect("bind second server");
+    let bound_ep2 = server2.bound_endpoint();
+    let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+    let server_task2 = tokio::spawn(async move { server2.serve(shutdown_rx2).await });
+
+    let client2 = IpcClient::new(bound_ep2);
+    let reloaded = client2.status().await.expect("status after restart");
+    assert!(reloaded.capabilities.camera_enabled);
+    assert!(!reloaded.capabilities.telemetry_enabled);
+    assert_eq!(
+        reloaded.gateway_url.as_deref(),
+        Some("wss://gateway.example.ts.net")
+    );
+
+    let _ = shutdown_tx2.send(true);
+    server_task2
+        .await
+        .expect("second server join")
+        .expect("second clean shutdown");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

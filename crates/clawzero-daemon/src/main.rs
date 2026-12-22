@@ -1,52 +1,50 @@
+use std::sync::Arc;
+
 use clawzero_common::config::ClawZeroConfig;
-use clawzero_common::ipc::NodeStatus;
+use clawzero_common::ipc::IpcEndpoint;
+use clawzero_daemon::{wait_for_shutdown_signal, DaemonState, IpcServer};
+use tokio::sync::{watch, Mutex};
 
-#[cfg(target_os = "linux")]
-mod platform {
-    pub fn target_label() -> &'static str {
-        "linux"
-    }
-}
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let config_path = ClawZeroConfig::default_path();
+    let state = match DaemonState::load(config_path.clone()) {
+        Ok(state) => Arc::new(Mutex::new(state)),
+        Err(err) => {
+            eprintln!(
+                "clawzero-daemon: failed to load config at {}: {err}",
+                config_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
 
-#[cfg(not(target_os = "linux"))]
-mod platform {
-    pub fn target_label() -> &'static str {
-        "mock-host"
-    }
-}
+    let endpoint = IpcEndpoint::from_env();
+    let server = match IpcServer::bind(&endpoint, Arc::clone(&state)).await {
+        Ok(server) => server,
+        Err(err) => {
+            eprintln!("clawzero-daemon: failed to bind IPC server on {endpoint}: {err}");
+            std::process::exit(1);
+        }
+    };
 
-/// Build the initial daemon status snapshot from configuration.
-fn initial_status(config: &ClawZeroConfig) -> NodeStatus {
-    NodeStatus {
-        gateway_url: config.gateway_url.clone(),
-        camera_enabled: config.capabilities.camera_enabled,
-        ..NodeStatus::default()
-    }
-}
-
-fn main() {
-    let config = ClawZeroConfig::default();
-    let status = initial_status(&config);
     println!(
-        "clawzero-daemon v{} ({}) initialized: state={:?}, camera_enabled={}",
+        "clawzero-daemon v{} listening on {} (config: {})",
         env!("CARGO_PKG_VERSION"),
-        platform::target_label(),
-        status.connection_state,
-        status.camera_enabled
+        server.bound_endpoint(),
+        config_path.display()
     );
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clawzero_common::ipc::ConnectionState;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
 
-    #[test]
-    fn initial_status_reflects_config() {
-        let mut cfg = ClawZeroConfig::default();
-        cfg.capabilities.camera_enabled = true;
-        let status = initial_status(&cfg);
-        assert_eq!(status.connection_state, ConnectionState::Disconnected);
-        assert!(status.camera_enabled);
+    if let Err(err) = server.serve(shutdown_rx).await {
+        eprintln!("clawzero-daemon: server error: {err}");
+        std::process::exit(1);
     }
+
+    println!("clawzero-daemon: shut down cleanly");
 }
