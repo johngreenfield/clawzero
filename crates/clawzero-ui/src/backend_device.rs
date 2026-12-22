@@ -152,6 +152,8 @@ async fn run_qr_scanner_viewfinder(
     let mut child = match StdCommand::new(&bin)
         .args([
             "--nopreview",
+            "--rotation",
+            "180",
             "--codec",
             "yuv420",
             "--width",
