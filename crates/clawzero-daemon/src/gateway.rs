@@ -8,10 +8,10 @@ use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{DeviceAuthPayloadV3, DeviceGrant, OPENCLAW_PROTOCOL_VERSION};
 use clawzero_common::ipc::ConnectionState;
 use clawzero_common::protocol::{
-    build_node_capabilities, detect_pairing_required, ConnectAuth, ConnectChallengePayload,
-    ConnectClientInfo, ConnectParams, EventFrame, GatewayFrame, HelloOkPayload, NodeInvokeError,
-    NodeInvokeRequest, NodeInvokeResultParams, RequestFrame, ResponseFrame,
-    GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE, GATEWAY_ROLE_NODE,
+    build_node_capabilities, detect_device_token_rejected, detect_pairing_required, ConnectAuth,
+    ConnectChallengePayload, ConnectClientInfo, ConnectParams, EventFrame, GatewayFrame,
+    HelloOkPayload, NodeInvokeError, NodeInvokeRequest, NodeInvokeResultParams, RequestFrame,
+    ResponseFrame, GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE, GATEWAY_ROLE_NODE,
     MAX_NODE_INVOKE_RESULT_BYTES,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -27,6 +27,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
+use crate::camera::capture_camera_snap;
 use crate::telemetry::{collect_device_info, collect_device_status};
 use crate::DaemonState;
 
@@ -218,6 +219,7 @@ struct ActiveTarget {
 enum SessionExit {
     Shutdown,
     DisconnectedByCommand,
+    AuthHalted(String),
     ReconnectNow,
     SwitchTarget(ActiveTarget),
     PendingApproval,
@@ -310,6 +312,14 @@ pub async fn run_gateway_loop(
             SessionExit::DisconnectedByCommand => {
                 target = None;
                 backoff = loop_cfg.initial_backoff;
+                continue;
+            }
+            SessionExit::AuthHalted(reason) => {
+                // Halt reconnect loop on a dead/revoked deviceToken until user re-pairs.
+                target = None;
+                backoff = loop_cfg.initial_backoff;
+                let mut guard = state.lock().await;
+                guard.set_connection(ConnectionState::Disconnected, Some(reason));
                 continue;
             }
             SessionExit::ReconnectNow => {
@@ -430,7 +440,7 @@ async fn run_single_session(
 
     // 2. Build and sign `connect` frame using DeviceIdentity (DeviceAuthPayloadV3).
     let connect_id = next_frame_id("connect");
-    let connect_frame = {
+    let (connect_frame, used_device_token) = {
         let guard = state.lock().await;
         let identity = match guard.credentials().identity() {
             Ok(id) => id,
@@ -448,13 +458,14 @@ async fn run_single_session(
 
         // Auth selection matching OpenClaw's selectGatewayConnectAuth:
         // prefer stored deviceToken when paired; otherwise bootstrapToken or shared token.
-        let (auth, sign_token) = if let Some(ref dt) = stored_device_token {
+        let (auth, sign_token, used_dt) = if let Some(ref dt) = stored_device_token {
             (
                 Some(ConnectAuth {
                     device_token: Some(dt.clone()),
                     ..ConnectAuth::default()
                 }),
                 Some(dt.as_str()),
+                true,
             )
         } else if let Some(ref bt) = target.bootstrap_token {
             (
@@ -463,6 +474,7 @@ async fn run_single_session(
                     ..ConnectAuth::default()
                 }),
                 Some(bt.as_str()),
+                false,
             )
         } else if let Some(ref tok) = target.shared_token {
             (
@@ -471,9 +483,10 @@ async fn run_single_session(
                     ..ConnectAuth::default()
                 }),
                 Some(tok.as_str()),
+                false,
             )
         } else {
-            (None, None)
+            (None, None, false)
         };
 
         let platform = std::env::consts::OS;
@@ -532,11 +545,14 @@ async fn run_single_session(
             }
         };
 
-        GatewayFrame::Req(RequestFrame {
-            id: connect_id.clone(),
-            method: "connect".to_string(),
-            params: Some(params_val),
-        })
+        (
+            GatewayFrame::Req(RequestFrame {
+                id: connect_id.clone(),
+                method: "connect".to_string(),
+                params: Some(params_val),
+            }),
+            used_dt,
+        )
     };
 
     let connect_json = match serde_json::to_string(&connect_frame) {
@@ -547,8 +563,15 @@ async fn run_single_session(
         return SessionExit::RetryableError(format!("send connect failed: {err}"));
     }
 
-    // 3. Await `connect` response (`hello-ok` or error / `PAIRING_REQUIRED`).
-    let hello = match wait_for_connect_response(&mut ws_rx, &connect_id, handshake_timeout).await {
+    // 3. Await `connect` response (`hello-ok` or error / `PAIRING_REQUIRED` / token mismatch).
+    let hello = match wait_for_connect_response(
+        &mut ws_rx,
+        &connect_id,
+        handshake_timeout,
+        used_device_token,
+    )
+    .await
+    {
         Ok(hello) => hello,
         Err(ConnectResponseError::PendingApproval(request_id)) => {
             let msg = match request_id {
@@ -563,6 +586,12 @@ async fn run_single_session(
             }
             let _ = ws_tx.send(Message::Close(None)).await;
             return SessionExit::PendingApproval;
+        }
+        Err(ConnectResponseError::DeviceTokenRejected(detail)) => {
+            let _ = ws_tx.send(Message::Close(None)).await;
+            return SessionExit::AuthHalted(format!(
+                "device token rejected ({detail}) — re-pair with: clawzero-ui --disconnect --forget && clawzero-ui --pair <setup-code-or-url>"
+            ));
         }
         Err(ConnectResponseError::Other(msg)) => {
             let _ = ws_tx.send(Message::Close(None)).await;
@@ -754,6 +783,7 @@ where
 
 enum ConnectResponseError {
     PendingApproval(Option<String>),
+    DeviceTokenRejected(String),
     Other(String),
 }
 
@@ -761,6 +791,7 @@ async fn wait_for_connect_response<S>(
     ws_rx: &mut S,
     connect_id: &str,
     handshake_timeout: Duration,
+    used_device_token: bool,
 ) -> Result<HelloOkPayload, ConnectResponseError>
 where
     S: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -801,6 +832,9 @@ where
                         } else if let Some(err) = error {
                             if let Some(req_id) = detect_pairing_required(&err) {
                                 return Err(ConnectResponseError::PendingApproval(req_id));
+                            }
+                            if detect_device_token_rejected(&err, used_device_token) {
+                                return Err(ConnectResponseError::DeviceTokenRejected(err.message));
                             }
                             return Err(ConnectResponseError::Other(format!(
                                 "connect rejected ({}): {}",
@@ -910,10 +944,21 @@ async fn dispatch_node_invoke(
                     "camera.snap is disabled by user configuration".to_string(),
                 )
             } else {
-                make_err(
-                    "NOT_IMPLEMENTED",
-                    "camera.snap handler pending CZ-6".to_string(),
+                let capture_timeout =
+                    Duration::from_millis(req.timeout_ms.unwrap_or(10_000).clamp(1_000, 15_000));
+                match capture_camera_snap(
+                    req.params_json.as_deref(),
+                    capture_timeout,
+                    hardware.camera_bin.as_deref(),
                 )
+                .await
+                {
+                    Ok(snap) => {
+                        let work = Ok(serde_json::to_string(&snap));
+                        encode_bounded_invoke_result(req, work)
+                    }
+                    Err(err) => make_err(err.code(), err.message().to_string()),
+                }
             }
         }
         other => make_err("NOT_IMPLEMENTED", format!("unsupported command '{other}'")),

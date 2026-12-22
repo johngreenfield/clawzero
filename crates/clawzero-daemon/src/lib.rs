@@ -1,3 +1,4 @@
+pub mod camera;
 pub mod gateway;
 pub mod telemetry;
 

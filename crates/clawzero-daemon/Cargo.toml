@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Persistent non-root OpenClaw Gateway WS v4 node daemon for Cardputer Zero"
 
 [dependencies]
+base64.workspace = true
 clawzero-common.workspace = true
 futures-util.workspace = true
 rustls.workspace = true

@@ -308,6 +308,44 @@ pub fn detect_pairing_required(err: &ErrorShape) -> Option<Option<String>> {
     None
 }
 
+/// Detect whether a Gateway `connect` error indicates the stored `deviceToken` is mismatched,
+/// stale, or revoked so the daemon can halt reconnect spam and prompt the user to re-pair.
+pub fn detect_device_token_rejected(err: &ErrorShape, used_device_token: bool) -> bool {
+    let details_code = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str);
+
+    if matches!(
+        details_code,
+        Some("AUTH_DEVICE_TOKEN_MISMATCH" | "AUTH_DEVICE_TOKEN_STALE" | "AUTH_DEVICE_TOKEN_LEGACY")
+    ) {
+        return true;
+    }
+
+    if matches!(
+        err.code.as_str(),
+        "AUTH_DEVICE_TOKEN_MISMATCH" | "AUTH_DEVICE_TOKEN_STALE" | "AUTH_DEVICE_TOKEN_LEGACY"
+    ) {
+        return true;
+    }
+
+    if used_device_token {
+        let msg_lower = err.message.to_ascii_lowercase();
+        if msg_lower.contains("device token mismatch")
+            || msg_lower.contains("token mismatch")
+            || msg_lower.contains("token revoked")
+            || msg_lower.contains("device token revoked")
+            || msg_lower.contains("invalid device token")
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

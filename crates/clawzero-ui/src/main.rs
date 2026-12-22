@@ -1,4 +1,4 @@
-use clawzero_common::ipc::IpcResponse;
+use clawzero_common::ipc::{Capability, IpcResponse};
 use clawzero_common::ipc_client::IpcClient;
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
@@ -154,6 +154,41 @@ async fn main() {
                     }
                     Err(err) => {
                         eprintln!("IPC pairing request failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--set-capability" => {
+                let (Some(cap_arg), Some(val_arg)) = (args.get(2), args.get(3)) else {
+                    eprintln!("Usage: clawzero-ui --set-capability <telemetry|camera> <on|off>");
+                    std::process::exit(2);
+                };
+                let capability = match cap_arg.to_ascii_lowercase().as_str() {
+                    "telemetry" => Capability::Telemetry,
+                    "camera" => Capability::Camera,
+                    other => {
+                        eprintln!(
+                            "Unknown capability '{other}' (expected 'telemetry' or 'camera')"
+                        );
+                        std::process::exit(2);
+                    }
+                };
+                let enabled = match val_arg.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    other => {
+                        eprintln!("Invalid state '{other}' (expected 'on' or 'off')");
+                        std::process::exit(2);
+                    }
+                };
+                match client.set_capability(capability, enabled).await {
+                    Ok(status) => {
+                        let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC set_capability failed: {err}");
                         std::process::exit(1);
                     }
                 }

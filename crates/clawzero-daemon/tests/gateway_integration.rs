@@ -3,9 +3,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use clawzero_common::config::{ClawZeroConfig, HardwareOverrides};
 use clawzero_common::identity::{
-    verify_challenge_signature, CredentialStore, DeviceAuthPayloadV3, OPENCLAW_PROTOCOL_VERSION,
+    verify_challenge_signature, CredentialStore, DeviceAuthPayloadV3, DeviceGrant,
+    OPENCLAW_PROTOCOL_VERSION,
 };
 use clawzero_common::ipc::{Capability, ConnectionState, IpcEndpoint, IpcResponse};
 use clawzero_common::ipc_client::IpcClient;
@@ -14,6 +17,7 @@ use clawzero_common::protocol::{
     ResponseFrame, MAX_NODE_INVOKE_RESULT_BYTES,
 };
 use clawzero_common::transport::{encode_pairing_setup_code, PairingSetupPayload};
+use clawzero_daemon::camera::CameraSnapPayload;
 use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
 use clawzero_daemon::telemetry::{DeviceInfoPayload, DeviceStatusPayload};
 use clawzero_daemon::{DaemonState, IpcServer};
@@ -62,6 +66,7 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
     let initial_cfg = ClawZeroConfig {
         hardware: HardwareOverrides {
             power_supply_path: Some(battery_fixture_dir.to_string_lossy().to_string()),
+            camera_bin: Some("mock".to_string()),
             ..HardwareOverrides::default()
         },
         ..ClawZeroConfig::default()
@@ -294,8 +299,12 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
                             tx.send(Message::Text(serde_json::to_string(&inv3).unwrap().into()))
                                 .await
                                 .unwrap();
-                        } else if !connect_params.commands.iter().any(|c| c == "device.status") {
-                            // On reconnect with telemetry disabled, verify device.status returns CAPABILITY_DISABLED
+                        } else if !connect_params.commands.iter().any(|c| c == "device.status")
+                            && connect_params.commands.iter().any(|c| c == "camera.snap")
+                        {
+                            // On reconnect with telemetry disabled & camera enabled:
+                            // - inv-4: device.status -> CAPABILITY_DISABLED
+                            // - inv-5: camera.snap -> ok + valid base64 JPEG
                             let inv4 = GatewayFrame::Event(EventFrame {
                                 event: "node.invoke.request".to_string(),
                                 payload: Some(json!({
@@ -305,7 +314,20 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
                                 })),
                                 seq: Some(4),
                             });
+                            let inv5 = GatewayFrame::Event(EventFrame {
+                                event: "node.invoke.request".to_string(),
+                                payload: Some(json!({
+                                    "id": "inv-5",
+                                    "nodeId": connect_params.device.id,
+                                    "command": "camera.snap",
+                                    "paramsJSON": r#"{"maxWidth":640,"quality":0.75}"#
+                                })),
+                                seq: Some(5),
+                            });
                             tx.send(Message::Text(serde_json::to_string(&inv4).unwrap().into()))
+                                .await
+                                .unwrap();
+                            tx.send(Message::Text(serde_json::to_string(&inv5).unwrap().into()))
                                 .await
                                 .unwrap();
                         }
@@ -502,7 +524,7 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
     for _ in 0..50 {
         if observed_device_token_used.load(Ordering::SeqCst)
             && observed_camera_advertised.load(Ordering::SeqCst)
-            && observed_invoke_results.lock().await.len() >= 4
+            && observed_invoke_results.lock().await.len() >= 5
         {
             break;
         }
@@ -527,6 +549,26 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
             inv4.error.as_ref().and_then(|e| e.code.as_deref()),
             Some("CAPABILITY_DISABLED")
         );
+
+        let inv5 = results
+            .iter()
+            .find(|r| r.id == "inv-5")
+            .expect("inv-5 camera.snap result when camera enabled");
+        assert!(inv5.ok);
+        let snap_json = inv5
+            .payload_json
+            .as_deref()
+            .expect("camera.snap payloadJSON");
+        assert!(snap_json.len() <= MAX_NODE_INVOKE_RESULT_BYTES);
+        let snap: CameraSnapPayload =
+            serde_json::from_str(snap_json).expect("valid CameraSnapPayload");
+        assert_eq!(snap.format, "jpg");
+        assert!(snap.width >= 1 && snap.height >= 1);
+        let jpeg_bytes = STANDARD
+            .decode(&snap.base64)
+            .expect("valid standard base64");
+        assert_eq!(&jpeg_bytes[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg_bytes[jpeg_bytes.len() - 2..], &[0xFF, 0xD9]);
     }
 
     // 5. Clean disconnect and shutdown
@@ -536,6 +578,125 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
     let _ = shutdown_tx.send(true);
     let _ = gw_shutdown_tx.send(true);
     let _ = ipc_task.await;
+    let _ = gw_loop_task.await;
+    let _ = gw_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn device_token_mismatch_halts_reconnect_and_surfaces_repair_hint() {
+    let dir = temp_dir("gw-token-mismatch");
+    let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gateway");
+    let gw_addr = gw_listener.local_addr().expect("mock gateway addr");
+    let gw_url = format!("ws://{gw_addr}");
+
+    // Seed saved credentials with a revoked/stale deviceToken.
+    let mut creds = CredentialStore::load_or_create(&credentials_path).expect("init creds");
+    creds.gateway_url = Some(gw_url.clone());
+    creds.grant = Some(DeviceGrant {
+        device_token: "revoked-stale-token".to_string(),
+        role: "node".to_string(),
+        scopes: vec![],
+        issued_at_ms: Some(1_737_264_000_000),
+    });
+    creds.save_atomic(&credentials_path).expect("save creds");
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (gw_shutdown_tx, mut gw_shutdown_rx) = watch::channel(false);
+    let gw_attempts = Arc::clone(&attempts);
+
+    let gw_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = gw_shutdown_rx.changed() => break,
+                accepted = gw_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let count = gw_attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::spawn(async move {
+                        let Ok(ws) = accept_async(stream).await else { return };
+                        let (mut tx, mut rx) = ws.split();
+                        let challenge = GatewayFrame::Event(EventFrame {
+                            event: "connect.challenge".to_string(),
+                            payload: Some(json!({ "nonce": format!("n-{count}"), "ts": 1_737_264_000_000u64 })),
+                            seq: Some(0),
+                        });
+                        let _ = tx.send(Message::Text(serde_json::to_string(&challenge).unwrap().into())).await;
+                        if let Some(Ok(Message::Text(raw_req))) = rx.next().await {
+                            if let Ok(GatewayFrame::Req(RequestFrame { id, .. })) =
+                                serde_json::from_str::<GatewayFrame>(&raw_req)
+                            {
+                                let err_res = GatewayFrame::Res(ResponseFrame {
+                                    id,
+                                    ok: false,
+                                    payload: None,
+                                    error: Some(ErrorShape {
+                                        code: "UNAUTHORIZED".to_string(),
+                                        message: "unauthorized: device token mismatch".to_string(),
+                                        details: Some(json!({
+                                            "code": "AUTH_DEVICE_TOKEN_MISMATCH"
+                                        })),
+                                        retryable: Some(false),
+                                        retry_after_ms: None,
+                                    }),
+                                });
+                                let _ = tx
+                                    .send(Message::Text(serde_json::to_string(&err_res).unwrap().into()))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let (gw_cmd_tx, gw_cmd_rx) = mpsc::channel(16);
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone(), credentials_path.clone())
+            .expect("load daemon state")
+            .with_gateway_tx(gw_cmd_tx),
+    ));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let gw_loop_task = tokio::spawn({
+        let st = Arc::clone(&state);
+        let rx = shutdown_rx.clone();
+        async move {
+            run_gateway_loop(
+                st,
+                gw_cmd_rx,
+                rx,
+                GatewayLoopConfig {
+                    initial_backoff: Duration::from_millis(20),
+                    max_backoff: Duration::from_millis(40),
+                    pending_approval_backoff: Duration::from_millis(20),
+                    handshake_timeout: Duration::from_secs(2),
+                },
+            )
+            .await;
+        }
+    });
+
+    // Wait long enough that a retry loop would have attempted many reconnects.
+    sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "daemon must halt reconnect loop after AUTH_DEVICE_TOKEN_MISMATCH"
+    );
+    let snapshot = state.lock().await.status_snapshot();
+    assert_eq!(snapshot.connection_state, ConnectionState::Disconnected);
+    let msg = snapshot.status_message.unwrap_or_default();
+    assert!(msg.contains("--disconnect --forget"), "msg was: {msg}");
+    assert!(msg.contains("--pair"), "msg was: {msg}");
+
+    let _ = shutdown_tx.send(true);
+    let _ = gw_shutdown_tx.send(true);
     let _ = gw_loop_task.await;
     let _ = gw_task.await;
     let _ = std::fs::remove_dir_all(&dir);

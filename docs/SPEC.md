@@ -219,7 +219,7 @@ Verified against `packages/gateway-protocol/src/client-info.ts`, `schema/primiti
   - `client.id` MUST be `"node-host"` (`GATEWAY_CLIENT_IDS.NODE_HOST`).
   - `client.mode` MUST be `"node"` (`GATEWAY_CLIENT_MODES.NODE`).
   - `platform`: `"linux"`, `deviceFamily`: `"linux"` (note: `normalizePlatformId("linux", family)` requires `family == "linux"` to classify as `PlatformId::linux`; other values fall back to `"unknown"`). Hardware identity is carried in `displayName: "ClawZero"` and `modelIdentifier: "M5Stack-CardputerZero"`.
-  - **Gateway command allowlist (`PLATFORM_DEFAULTS.linux`):** Upstream `PLATFORM_DEFAULTS.linux` contains desktop host commands only — `device.info`, `device.status`, and `camera.snap` (which is in `DEFAULT_DANGEROUS_NODE_COMMANDS` across all platforms) are **not** allowlisted by default for `linux` nodes. To expose them on the Gateway, the operator adds them to `gateway.nodes.commands.allow` (e.g. `["device.info", "device.status", "camera.snap"]`), which merges directly into the node's effective allowlist.
+  - **Gateway command allowlist (`PLATFORM_DEFAULTS.linux`):** Upstream `PLATFORM_DEFAULTS.linux` contains desktop host commands only — `device.info`, `device.status`, and `camera.snap` (which is in `DEFAULT_DANGEROUS_NODE_COMMANDS` across all platforms) are **not** allowlisted by default for `linux` nodes. **Live-verified on OpenClaw 2026.12.17+:** the Linux node allowlist config key is `gateway.nodes.commands.allow` (not the older `gateway.nodes.allowCommands`), e.g. `["device.info", "device.status", "camera.snap"]`.
 - **Dynamic `caps` / `commands` / `permissions`:**
   - `telemetry_enabled == true` → advertises cap `"device"` and commands `["device.info", "device.status"]`.
   - `camera_enabled == true` → advertises cap `"camera"`, command `"camera.snap"`, and `permissions: { "camera": true }` (aligned with upstream Android/iOS permission key naming).
@@ -252,3 +252,30 @@ Aligned with upstream `apps/android/.../DeviceHandler.kt` (`payloadJSON` string 
   - `network`: `status` (`"connected" | "offline"`), `isExpensive`, `isConstrained`, `interfaces` (`["wifi"]` / `["wired"]`), plus optional `interfaceName`, `ipAddress`, `wifiRssiDbm`.
   - `rtc`: optional `{ present, device, time }` from `/sys/class/rtc/rtc*`.
   - `uptimeSeconds`: float seconds from `/proc/uptime`.
+
+### 4.8 Opt-In `camera.snap` Contract (IMX219)
+
+Verified against upstream `src/cli/nodes-camera.ts` (`parseCameraSnapPayload`), `apps/android/.../CameraHandler.kt`, and `CameraCaptureManager.kt`:
+
+- **Capability & Permission Advertisement:** Only advertised when `camera_enabled == true`:
+  - `caps`: includes `"camera"`
+  - `commands`: includes `"camera.snap"`
+  - `permissions`: `{ "camera": true }` (or `false` when disabled)
+  - Invoking `camera.snap` while `camera_enabled == false` returns `ok: false` with `error.code = "CAPABILITY_DISABLED"`.
+- **Accepted `paramsJSON` fields (all optional):**
+  - `maxWidth`: integer pixel width (ClawZero default `640`, clamped `160..=1280`; height computed at 4:3 aspect ratio aligned to even pixels, e.g. `640×480`).
+  - `quality`: float `0.1..=1.0` (upstream Android/iOS convention; also accepts `10..=95` integer scale; ClawZero default `75` / `0.75`).
+  - `delayMs`: optional capture delay in milliseconds (clamped `0..=5000`; `0` uses `--immediate`).
+  - `facing` / `format`: accepted and normalized (`facing` ignored on single-sensor IMX219 Linux node; output format is `"jpg"`).
+- **Response `payloadJSON` schema:**
+  ```json
+  {
+    "format": "jpg",
+    "base64": "<standard-base64-jpeg>",
+    "width": 640,
+    "height": 480
+  }
+  ```
+- **On-device capture & size guard:**
+  - Invokes `/usr/bin/rpicam-still --immediate --nopreview --width <W> --height <H> --quality <Q> -o -` (stdout capture, zero SD card writes; overridable via `CLAWZERO_CAMERA_BIN` for testing).
+  - Pre-flight verified as `clawzero:video`: `/dev/video*`, `/dev/media*`, and `/dev/dma_heap/*` are `root:video` (`0660`); 640×480 @ q75 produces ~48 KB JPEG (~64 KB base64), well under the 180 KiB / 200 KiB payload cap.

@@ -58,6 +58,9 @@ pub struct HardwareOverrides {
     pub keyboard_evdev_path: Option<String>,
     /// Override for `/sys/class/power_supply/*` battery sysfs directory.
     pub power_supply_path: Option<String>,
+    /// Override for `/usr/bin/rpicam-still` camera CLI binary (or `"mock"` for testing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_bin: Option<String>,
 }
 
 impl ClawZeroConfig {
