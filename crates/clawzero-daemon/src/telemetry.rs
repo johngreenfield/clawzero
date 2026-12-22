@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use clawzero_common::config::HardwareOverrides;
 
+/// Optional environment variable overriding the Linux `/sys/class/power_supply/*` directory.
+pub const POWER_SUPPLY_DIR_ENV: &str = "CLAWZERO_POWER_SUPPLY_DIR";
+
 /// Response payload for `device.info` aligned with OpenClaw's shared device contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -398,6 +401,15 @@ mod platform {
                 return Some(p);
             }
         }
+        if let Ok(env_dir) = std::env::var(POWER_SUPPLY_DIR_ENV) {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
 
         let entries: Vec<PathBuf> = std::fs::read_dir("/sys/class/power_supply")
             .ok()?
@@ -711,5 +723,19 @@ Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
         assert_eq!(bat.time_to_full_seconds, Some(4500));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_device_status_handles_missing_optional_hardware_gracefully() {
+        let status = collect_device_status(&HardwareOverrides::default());
+        assert!(status.memory.total_bytes > 0);
+        assert!(status.storage.total_bytes > 0);
+        assert!(status.cpu.cores >= 1);
+        assert!(status.uptime_seconds >= 0.0);
+        // On a battery-less Linux VM `level_percent` is legitimately `None`;
+        // when present it must stay within 0..=100.
+        if let Some(pct) = status.battery.level_percent {
+            assert!(pct <= 100);
+        }
     }
 }

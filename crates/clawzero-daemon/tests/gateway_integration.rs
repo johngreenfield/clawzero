@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clawzero_common::config::{ClawZeroConfig, HardwareOverrides};
 use clawzero_common::identity::{
     verify_challenge_signature, CredentialStore, DeviceAuthPayloadV3, OPENCLAW_PROTOCOL_VERSION,
 };
@@ -48,6 +49,26 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
     let dir = temp_dir("gw-v4-e2e");
     let config_path = dir.join("config.json");
     let credentials_path = dir.join("credentials.json");
+
+    // Seed a deterministic BQ27220 sysfs fixture so device.status battery parsing
+    // is exercised identically on Windows and on battery-less Linux CI VMs.
+    let battery_fixture_dir = dir.join("bq27220-0");
+    std::fs::create_dir_all(&battery_fixture_dir).expect("create battery fixture dir");
+    std::fs::write(battery_fixture_dir.join("capacity"), "48\n").unwrap();
+    std::fs::write(battery_fixture_dir.join("status"), "Charging\n").unwrap();
+    std::fs::write(battery_fixture_dir.join("voltage_now"), "3796000\n").unwrap();
+    std::fs::write(battery_fixture_dir.join("current_now"), "546000\n").unwrap();
+    std::fs::write(battery_fixture_dir.join("temp"), "259\n").unwrap();
+    let initial_cfg = ClawZeroConfig {
+        hardware: HardwareOverrides {
+            power_supply_path: Some(battery_fixture_dir.to_string_lossy().to_string()),
+            ..HardwareOverrides::default()
+        },
+        ..ClawZeroConfig::default()
+    };
+    initial_cfg
+        .save_atomic(&config_path)
+        .expect("write initial test config");
 
     // --- Spin up local mock OpenClaw Gateway WS v4 server ---
     let gw_listener = TcpListener::bind("127.0.0.1:0")
@@ -460,7 +481,9 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
         assert!(status.memory.total_bytes > 0);
         assert!(status.storage.total_bytes > 0);
         assert!(status.cpu.cores >= 1);
-        assert!(status.battery.level_percent.is_some());
+        assert_eq!(status.battery.level_percent, Some(48));
+        assert_eq!(status.battery.state, "charging");
+        assert_eq!(status.battery.voltage_mv, Some(3796));
     }
 
     // 4. Enable camera & disable telemetry -> triggers reconnect using persisted deviceToken
