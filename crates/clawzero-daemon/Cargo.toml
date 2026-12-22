@@ -11,6 +11,7 @@ description = "Persistent non-root OpenClaw Gateway WS v4 node daemon for Cardpu
 base64.workspace = true
 clawzero-common.workspace = true
 futures-util.workspace = true
+mdns-sd.workspace = true
 rustls.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true

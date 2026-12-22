@@ -1,23 +1,36 @@
 #[cfg(all(feature = "device", target_os = "linux"))]
 use std::path::PathBuf;
 #[cfg(all(feature = "device", target_os = "linux"))]
+use std::process::Stdio;
+#[cfg(all(feature = "device", target_os = "linux"))]
 use std::time::Duration;
 
 #[cfg(all(feature = "device", target_os = "linux"))]
-use clawzero_common::ipc::{IpcResponse, NodeStatus};
+use clawzero_common::ipc::{DiscoveredGateway, IpcResponse, NodeStatus};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use clawzero_common::ipc_client::IpcClient;
+#[cfg(all(feature = "device", target_os = "linux"))]
+use clawzero_common::transport::PairingSetupPayload;
 #[cfg(all(feature = "device", target_os = "linux"))]
 use evdev::{Device, EventType, Key};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use framebuffer::Framebuffer;
 #[cfg(all(feature = "device", target_os = "linux"))]
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::io::AsyncReadExt;
+#[cfg(all(feature = "device", target_os = "linux"))]
+use tokio::process::Command;
+#[cfg(all(feature = "device", target_os = "linux"))]
+use tokio::signal::unix::{signal, Signal, SignalKind};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use tokio::sync::mpsc;
 
 #[cfg(all(feature = "device", target_os = "linux"))]
 use crate::app::{AppState, UiAction, UiEvent};
+#[cfg(all(feature = "device", target_os = "linux"))]
+use crate::qr::{
+    decode_qr_from_luma, render_viewfinder, DEFAULT_QR_VID_BIN, QR_FRAME_HEIGHT, QR_FRAME_WIDTH,
+    QR_VID_BIN_ENV, QR_YUV420_FRAME_BYTES, QR_Y_PLANE_BYTES,
+};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use crate::render::render_app;
 #[cfg(all(feature = "device", target_os = "linux"))]
@@ -97,6 +110,116 @@ fn discover_keyboard() -> Option<Device> {
 }
 
 #[cfg(all(feature = "device", target_os = "linux"))]
+enum QrScanOutcome {
+    Decoded(String, PairingSetupPayload),
+    Cancelled,
+    Shutdown,
+    Error(String),
+}
+
+#[cfg(all(feature = "device", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+async fn run_qr_scanner_viewfinder(
+    fb: &mut Framebuffer,
+    fb_frame: &mut [u8],
+    fb_w: u32,
+    fb_h: u32,
+    bpp: u32,
+    stride: u32,
+    canvas: &mut Canvas,
+    ev_rx: &mut mpsc::UnboundedReceiver<UiEvent>,
+    sigterm: &mut Signal,
+) -> QrScanOutcome {
+    let bin = std::env::var(QR_VID_BIN_ENV)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_QR_VID_BIN.to_string());
+
+    let mut child = match Command::new(&bin)
+        .args([
+            "--nopreview",
+            "--codec",
+            "yuv420",
+            "--width",
+            "640",
+            "--height",
+            "360",
+            "--framerate",
+            "5",
+            "-t",
+            "0",
+            "-o",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) => return QrScanOutcome::Error(format!("rpicam-vid failed: {err}")),
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        return QrScanOutcome::Error("rpicam-vid missing stdout".to_string());
+    };
+
+    let mut frame_buf = vec![0u8; QR_YUV420_FRAME_BYTES];
+    let mut last_status: Option<String> = None;
+
+    let outcome = loop {
+        tokio::select! {
+            _ = sigterm.recv() => break QrScanOutcome::Shutdown,
+            _ = tokio::signal::ctrl_c() => break QrScanOutcome::Shutdown,
+            ev = ev_rx.recv() => {
+                match ev {
+                    Some(UiEvent::Back) => break QrScanOutcome::Cancelled,
+                    None => break QrScanOutcome::Shutdown,
+                    _ => {}
+                }
+            }
+            read_res = stdout.read_exact(&mut frame_buf) => {
+                match read_res {
+                    Ok(_) => {
+                        let y_plane = &frame_buf[..QR_Y_PLANE_BYTES];
+                        render_viewfinder(
+                            y_plane,
+                            QR_FRAME_WIDTH,
+                            QR_FRAME_HEIGHT,
+                            canvas,
+                            last_status.as_deref(),
+                        );
+                        canvas.write_to_fb_slice(fb_frame, fb_w, fb_h, bpp, stride);
+                        fb.write_frame(fb_frame);
+
+                        match decode_qr_from_luma(y_plane, QR_FRAME_WIDTH, QR_FRAME_HEIGHT) {
+                            Some(Ok((code, payload))) => {
+                                break QrScanOutcome::Decoded(code, payload);
+                            }
+                            Some(Err(err)) => {
+                                last_status = Some(format!("Invalid QR: {err}"));
+                            }
+                            None => {}
+                        }
+                    }
+                    Err(err) => {
+                        break QrScanOutcome::Error(format!("camera stream ended: {err}"));
+                    }
+                }
+            }
+        }
+    };
+
+    // Always terminate and reap rpicam-vid immediately so IMX219 is never left locked.
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    outcome
+}
+
+#[cfg(all(feature = "device", target_os = "linux"))]
 pub async fn run_device(client: IpcClient) {
     let fb_path = std::env::var(FB_DEV_ENV)
         .ok()
@@ -168,6 +291,7 @@ pub async fn run_device(client: IpcClient) {
         }
     });
 
+    let (mdns_tx, mut mdns_rx) = mpsc::channel::<Result<Vec<DiscoveredGateway>, String>>(2);
     let mut sigterm = signal(SignalKind::terminate()).expect("install SIGTERM handler");
 
     let mut app = AppState::new();
@@ -197,10 +321,51 @@ pub async fn run_device(client: IpcClient) {
                 }
                 dirty = true;
             }
+            Some(mdns_res) = mdns_rx.recv() => {
+                app.apply_mdns_results(mdns_res);
+                dirty = true;
+            }
             Some(ev) = ev_rx.recv() => {
                 match app.handle_event(ev) {
                     UiAction::None => {}
                     UiAction::Quit => break,
+                    UiAction::StartQrScan => {
+                        match run_qr_scanner_viewfinder(
+                            &mut fb,
+                            &mut fb_frame,
+                            fb_w,
+                            fb_h,
+                            bpp,
+                            stride,
+                            &mut canvas,
+                            &mut ev_rx,
+                            &mut sigterm,
+                        )
+                        .await
+                        {
+                            QrScanOutcome::Decoded(code, payload) => {
+                                app.open_qr_confirmation(code, &payload);
+                            }
+                            QrScanOutcome::Cancelled => {
+                                app.set_toast("QR scan cancelled");
+                            }
+                            QrScanOutcome::Shutdown => break,
+                            QrScanOutcome::Error(err) => {
+                                app.set_toast(err);
+                            }
+                        }
+                    }
+                    UiAction::DiscoverMdns => {
+                        let disc_client = action_client.clone();
+                        let tx = mdns_tx.clone();
+                        tokio::spawn(async move {
+                            let res = disc_client
+                                .discover_gateways(Some(2_500))
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(res).await;
+                        });
+                    }
                     UiAction::StartPairing { gateway_url } => {
                         match action_client
                             .start_pairing(None, Some(gateway_url), None)
@@ -208,6 +373,36 @@ pub async fn run_device(client: IpcClient) {
                         {
                             Ok(IpcResponse::Ok { message }) => {
                                 app.set_toast(message.unwrap_or_else(|| "Pairing started".to_string()));
+                            }
+                            Ok(IpcResponse::Error { message, .. }) => app.set_toast(message),
+                            Ok(_) => {}
+                            Err(err) => app.set_toast(format!("IPC error: {err}")),
+                        }
+                    }
+                    UiAction::StartPairingSetupCode { setup_code } => {
+                        match action_client
+                            .start_pairing(Some(setup_code), None, None)
+                            .await
+                        {
+                            Ok(IpcResponse::Ok { message }) => {
+                                app.set_toast(message.unwrap_or_else(|| "QR pairing started".to_string()));
+                            }
+                            Ok(IpcResponse::Error { message, .. }) => app.set_toast(message),
+                            Ok(_) => {}
+                            Err(err) => app.set_toast(format!("IPC error: {err}")),
+                        }
+                    }
+                    UiAction::StartPairingMdns {
+                        gateway_url,
+                        token,
+                        tls_fingerprint,
+                    } => {
+                        match action_client
+                            .start_pairing_with_pin(None, Some(gateway_url), token, tls_fingerprint, true)
+                            .await
+                        {
+                            Ok(IpcResponse::Ok { message }) => {
+                                app.set_toast(message.unwrap_or_else(|| "LAN pairing started".to_string()));
                             }
                             Ok(IpcResponse::Error { message, .. }) => app.set_toast(message),
                             Ok(_) => {}

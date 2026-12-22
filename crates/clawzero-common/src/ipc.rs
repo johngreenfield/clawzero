@@ -128,12 +128,32 @@ impl Default for NodeStatus {
     }
 }
 
+/// LAN OpenClaw Gateway discovered via `_openclaw-gw._tcp.local.` mDNS/DNS-SD.
+///
+/// The `url` is strictly constructed from the resolved SRV + A/AAAA endpoint (CVE-2026-26327).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredGateway {
+    pub display_name: String,
+    pub url: String,
+    pub resolved_ip: String,
+    pub port: u16,
+    pub tls: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
 /// Local JSON-lines IPC request sent from `clawzero-ui` (or CLI) to `clawzero-daemon`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
     Status,
+    DiscoverGateways {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+    },
     SetCapability {
         capability: Capability,
         enabled: bool,
@@ -145,6 +165,10 @@ pub enum IpcRequest {
         gateway_url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_fingerprint: Option<String>,
+        #[serde(default)]
+        from_mdns: bool,
     },
     Disconnect {
         #[serde(default)]
@@ -157,6 +181,10 @@ impl std::fmt::Debug for IpcRequest {
         match self {
             Self::Ping => write!(f, "Ping"),
             Self::Status => write!(f, "Status"),
+            Self::DiscoverGateways { timeout_ms } => f
+                .debug_struct("DiscoverGateways")
+                .field("timeout_ms", timeout_ms)
+                .finish(),
             Self::SetCapability {
                 capability,
                 enabled,
@@ -169,11 +197,15 @@ impl std::fmt::Debug for IpcRequest {
                 setup_code,
                 gateway_url,
                 token,
+                tls_fingerprint,
+                from_mdns,
             } => f
                 .debug_struct("StartPairing")
                 .field("setup_code", &setup_code.as_ref().map(|_| "[REDACTED]"))
                 .field("gateway_url", gateway_url)
                 .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .field("tls_fingerprint", tls_fingerprint)
+                .field("from_mdns", from_mdns)
                 .finish(),
             Self::Disconnect { forget } => f
                 .debug_struct("Disconnect")
@@ -189,6 +221,9 @@ impl std::fmt::Debug for IpcRequest {
 pub enum IpcResponse {
     Pong,
     Status(NodeStatus),
+    DiscoveredGateways {
+        gateways: Vec<DiscoveredGateway>,
+    },
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
@@ -212,10 +247,15 @@ mod tests {
                 capability: Capability::Camera,
                 enabled: true,
             },
+            IpcRequest::DiscoverGateways {
+                timeout_ms: Some(2500),
+            },
             IpcRequest::StartPairing {
                 setup_code: None,
                 gateway_url: Some("wss://gw.example.ts.net".to_string()),
                 token: None,
+                tls_fingerprint: None,
+                from_mdns: false,
             },
             IpcRequest::Disconnect { forget: false },
         ];

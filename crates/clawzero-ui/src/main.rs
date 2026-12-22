@@ -1,6 +1,7 @@
 mod app;
 mod backend_device;
 mod backend_sim;
+mod qr;
 mod render;
 mod surface;
 
@@ -37,6 +38,17 @@ async fn main() {
                 }
                 Err(err) => {
                     eprintln!("IPC status failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--discover" => match client.discover_gateways(Some(2_500)).await {
+                Ok(gateways) => {
+                    let pretty = serde_json::to_string_pretty(&gateways).unwrap_or_default();
+                    println!("{pretty}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC discover failed: {err}");
                     std::process::exit(1);
                 }
             },
@@ -136,7 +148,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --pair, --set-capability, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --pair, --set-capability, --disconnect"
                 );
                 std::process::exit(2);
             }

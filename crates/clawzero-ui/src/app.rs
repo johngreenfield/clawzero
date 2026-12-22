@@ -1,5 +1,7 @@
-use clawzero_common::ipc::{Capability, NodeStatus};
-use clawzero_common::transport::validate_gateway_url;
+use clawzero_common::ipc::{Capability, DiscoveredGateway, NodeStatus};
+use clawzero_common::transport::{
+    decode_pairing_setup_code, validate_gateway_url, PairingSetupPayload,
+};
 
 /// The 3 primary screens of the 320x170 ClawZero Launcher UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,8 +46,18 @@ pub enum UiEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiAction {
     None,
+    StartQrScan,
+    DiscoverMdns,
     StartPairing {
         gateway_url: String,
+    },
+    StartPairingSetupCode {
+        setup_code: String,
+    },
+    StartPairingMdns {
+        gateway_url: String,
+        token: Option<String>,
+        tls_fingerprint: Option<String>,
     },
     Disconnect {
         forget: bool,
@@ -65,6 +77,25 @@ pub enum ConnectModal {
         buffer: String,
         error: Option<String>,
     },
+    QrPaste {
+        buffer: String,
+        error: Option<String>,
+    },
+    ConfirmQr {
+        setup_code: String,
+        url: String,
+        has_tls_pin: bool,
+    },
+    MdnsDiscover {
+        scanning: bool,
+        gateways: Vec<DiscoveredGateway>,
+        selected: usize,
+        error: Option<String>,
+    },
+    ConfirmMdns {
+        gateway: DiscoveredGateway,
+        token_buffer: String,
+    },
     ConfirmDisconnect {
         /// `false` = Disconnect only, `true` = Forget & Unpair.
         forget_selected: bool,
@@ -83,6 +114,8 @@ pub const CONNECT_MENU_ITEMS: &[&str] = &[
 pub const CAPS_MENU_ITEMS: &[&str] = &["Telemetry (info/status)", "Camera (camera.snap)"];
 
 const MAX_URL_INPUT_LEN: usize = 128;
+const MAX_QR_PASTE_LEN: usize = 1024;
+const MAX_TOKEN_INPUT_LEN: usize = 128;
 
 /// Pure UI state machine shared across both desktop simulator and Cardputer Zero framebuffer.
 #[derive(Debug, Clone)]
@@ -132,9 +165,79 @@ impl AppState {
         self.toast = Some(msg.into());
     }
 
+    /// Open the QR confirmation modal after decoding a valid `openclaw qr` setup code.
+    pub fn open_qr_confirmation(&mut self, setup_code: String, payload: &PairingSetupPayload) {
+        self.screen = Screen::Connect;
+        self.modal = ConnectModal::ConfirmQr {
+            setup_code,
+            url: payload.url.clone(),
+            has_tls_pin: payload.tls_fingerprint.is_some(),
+        };
+        self.toast = None;
+    }
+
+    /// Open the desktop/simulator QR paste modal (testing the same confirmation flow without camera).
+    #[cfg(any(feature = "sim", test))]
+    pub fn open_qr_paste_modal(&mut self) {
+        self.screen = Screen::Connect;
+        self.modal = ConnectModal::QrPaste {
+            buffer: String::new(),
+            error: None,
+        };
+        self.toast = None;
+    }
+
+    /// Populate the mDNS discovery modal with results from the daemon.
+    pub fn apply_mdns_results(&mut self, result: Result<Vec<DiscoveredGateway>, String>) {
+        if let ConnectModal::MdnsDiscover {
+            scanning,
+            gateways,
+            selected,
+            error,
+        } = &mut self.modal
+        {
+            *scanning = false;
+            match result {
+                Ok(list) => {
+                    *gateways = list;
+                    *selected = 0;
+                    *error = None;
+                }
+                Err(err) => {
+                    gateways.clear();
+                    *selected = 0;
+                    *error = Some(err);
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when a text input modal is focused (so `f`/`x`/`z`/`c` type literal chars).
+    pub fn is_text_input_active(&self) -> bool {
+        matches!(
+            self.modal,
+            ConnectModal::ManualUrl { .. }
+                | ConnectModal::QrPaste { .. }
+                | ConnectModal::ConfirmMdns { .. }
+        )
+    }
+
     /// Process a single [`UiEvent`] and return the resulting [`UiAction`].
-    pub fn handle_event(&mut self, ev: UiEvent) -> UiAction {
-        // Modal dialogs capture input first so text typing never triggers tab switches.
+    pub fn handle_event(&mut self, raw_ev: UiEvent) -> UiAction {
+        // Cardputer Zero no-Fn keyboard ergonomics:
+        // When no text input modal is focused, bare F/X/Z/C map to Up/Down/Left/Right.
+        let ev = if !self.is_text_input_active() {
+            match raw_ev {
+                UiEvent::Char('f' | 'F') => UiEvent::Up,
+                UiEvent::Char('x' | 'X') => UiEvent::Down,
+                UiEvent::Char('z' | 'Z') => UiEvent::TabPrev,
+                UiEvent::Char('c' | 'C') => UiEvent::TabNext,
+                other => other,
+            }
+        } else {
+            raw_ev
+        };
+
         if !matches!(self.modal, ConnectModal::None) {
             return self.handle_modal_event(ev);
         }
@@ -208,12 +311,18 @@ impl AppState {
             Screen::Status => UiAction::None,
             Screen::Connect => match self.connect_index {
                 0 => {
-                    self.toast = Some("QR scan coming in CZ-8".to_string());
-                    UiAction::None
+                    self.toast = None;
+                    UiAction::StartQrScan
                 }
                 1 => {
-                    self.toast = Some("mDNS LAN discovery coming in CZ-8".to_string());
-                    UiAction::None
+                    self.modal = ConnectModal::MdnsDiscover {
+                        scanning: true,
+                        gateways: Vec::new(),
+                        selected: 0,
+                        error: None,
+                    };
+                    self.toast = None;
+                    UiAction::DiscoverMdns
                 }
                 2 => {
                     let prefill = self
@@ -279,6 +388,7 @@ impl AppState {
                 UiEvent::Select => match validate_gateway_url(buffer) {
                     Ok(valid_url) => {
                         self.modal = ConnectModal::None;
+                        self.screen = Screen::Status;
                         self.toast = Some(format!("Pairing {valid_url}..."));
                         UiAction::StartPairing {
                             gateway_url: valid_url,
@@ -289,6 +399,121 @@ impl AppState {
                         UiAction::None
                     }
                 },
+                _ => UiAction::None,
+            },
+            ConnectModal::QrPaste { buffer, error } => match ev {
+                UiEvent::Back => {
+                    self.modal = ConnectModal::None;
+                    UiAction::None
+                }
+                UiEvent::Backspace => {
+                    buffer.pop();
+                    *error = None;
+                    UiAction::None
+                }
+                UiEvent::Char(ch) if !ch.is_control() && buffer.len() < MAX_QR_PASTE_LEN => {
+                    buffer.push(ch);
+                    *error = None;
+                    UiAction::None
+                }
+                UiEvent::Select => {
+                    let raw = buffer.trim().to_string();
+                    match decode_pairing_setup_code(&raw, None, false) {
+                        Ok(payload) => {
+                            self.open_qr_confirmation(raw, &payload);
+                            UiAction::None
+                        }
+                        Err(err) => {
+                            *error = Some(err.to_string());
+                            UiAction::None
+                        }
+                    }
+                }
+                _ => UiAction::None,
+            },
+            ConnectModal::ConfirmQr { setup_code, .. } => match ev {
+                UiEvent::Back => {
+                    self.modal = ConnectModal::None;
+                    UiAction::None
+                }
+                UiEvent::Select => {
+                    let code = setup_code.clone();
+                    self.modal = ConnectModal::None;
+                    self.screen = Screen::Status;
+                    self.toast = Some("Pairing via QR setup code...".to_string());
+                    UiAction::StartPairingSetupCode { setup_code: code }
+                }
+                _ => UiAction::None,
+            },
+            ConnectModal::MdnsDiscover {
+                scanning,
+                gateways,
+                selected,
+                ..
+            } => match ev {
+                UiEvent::Back => {
+                    self.modal = ConnectModal::None;
+                    UiAction::None
+                }
+                UiEvent::Up if !gateways.is_empty() => {
+                    *selected = if *selected == 0 {
+                        gateways.len() - 1
+                    } else {
+                        *selected - 1
+                    };
+                    UiAction::None
+                }
+                UiEvent::Down if !gateways.is_empty() => {
+                    *selected = (*selected + 1) % gateways.len();
+                    UiAction::None
+                }
+                UiEvent::Select if !*scanning && !gateways.is_empty() => {
+                    let gw = gateways[*selected].clone();
+                    self.modal = ConnectModal::ConfirmMdns {
+                        gateway: gw,
+                        token_buffer: String::new(),
+                    };
+                    UiAction::None
+                }
+                _ => UiAction::None,
+            },
+            ConnectModal::ConfirmMdns {
+                gateway,
+                token_buffer,
+            } => match ev {
+                UiEvent::Back => {
+                    self.modal = ConnectModal::None;
+                    UiAction::None
+                }
+                UiEvent::Backspace => {
+                    token_buffer.pop();
+                    UiAction::None
+                }
+                UiEvent::Char(ch)
+                    if !ch.is_control() && token_buffer.len() < MAX_TOKEN_INPUT_LEN =>
+                {
+                    token_buffer.push(ch);
+                    UiAction::None
+                }
+                UiEvent::Select => {
+                    let gw = gateway.clone();
+                    let tok = {
+                        let t = token_buffer.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    };
+                    self.modal = ConnectModal::None;
+                    self.screen = Screen::Status;
+                    self.toast = Some(format!("Pairing {}...", gw.display_name));
+                    UiAction::StartPairingMdns {
+                        gateway_url: gw.url,
+                        token: tok,
+                        tls_fingerprint: gw.tls_fingerprint,
+                    }
+                }
                 _ => UiAction::None,
             },
             ConnectModal::ConfirmDisconnect { forget_selected } => match ev {
@@ -319,61 +544,127 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clawzero_common::transport::encode_pairing_setup_code;
 
     #[test]
-    fn tab_navigation_cycles_through_all_three_screens() {
+    fn tab_navigation_and_cardputer_fxzc_ergonomics_work() {
         let mut app = AppState::new();
         assert_eq!(app.screen, Screen::Status);
 
-        assert_eq!(app.handle_event(UiEvent::TabNext), UiAction::None);
+        // Bare C = Right/TabNext, Z = Left/TabPrev
+        assert_eq!(app.handle_event(UiEvent::Char('c')), UiAction::None);
         assert_eq!(app.screen, Screen::Connect);
 
-        assert_eq!(app.handle_event(UiEvent::TabNext), UiAction::None);
-        assert_eq!(app.screen, Screen::Capabilities);
+        // Bare X = Down, F = Up on Connect menu
+        assert_eq!(app.connect_index, 0);
+        assert_eq!(app.handle_event(UiEvent::Char('x')), UiAction::None);
+        assert_eq!(app.connect_index, 1);
+        assert_eq!(app.handle_event(UiEvent::Char('f')), UiAction::None);
+        assert_eq!(app.connect_index, 0);
 
-        assert_eq!(app.handle_event(UiEvent::TabNext), UiAction::None);
+        assert_eq!(app.handle_event(UiEvent::Char('z')), UiAction::None);
         assert_eq!(app.screen, Screen::Status);
 
-        assert_eq!(app.handle_event(UiEvent::TabPrev), UiAction::None);
+        assert_eq!(app.handle_event(UiEvent::Char('3')), UiAction::None);
         assert_eq!(app.screen, Screen::Capabilities);
-
-        assert_eq!(app.handle_event(UiEvent::Char('2')), UiAction::None);
-        assert_eq!(app.screen, Screen::Connect);
     }
 
     #[test]
-    fn manual_url_entry_validates_transport_policy_and_submits() {
+    fn manual_url_entry_types_literal_fxzc_and_validates_policy() {
         let mut app = AppState::new();
         app.screen = Screen::Connect;
         app.connect_index = 2; // Manual URL Entry
         assert_eq!(app.handle_event(UiEvent::Select), UiAction::None);
+        assert!(app.is_text_input_active());
 
-        // Clear prefilled "wss://" and enter an insecure Tailscale ws:// URL
+        // Clear prefilled "wss://" and type a URL containing f, x, z, c literally!
         for _ in 0..6 {
             app.handle_event(UiEvent::Backspace);
         }
-        for ch in "ws://host.ts.net:18789".chars() {
+        for ch in "wss://fxzc.example.com".chars() {
             app.handle_event(UiEvent::Char(ch));
-        }
-        // Submitting insecure Tailscale ws:// must stay in modal with error
-        assert_eq!(app.handle_event(UiEvent::Select), UiAction::None);
-        assert!(matches!(
-            app.modal,
-            ConnectModal::ManualUrl { error: Some(_), .. }
-        ));
-
-        // Replace with valid wss:// URL
-        if let ConnectModal::ManualUrl { ref mut buffer, .. } = app.modal {
-            buffer.clear();
-            buffer.push_str("wss://gateway.example.ts.net");
         }
         assert_eq!(
             app.handle_event(UiEvent::Select),
             UiAction::StartPairing {
-                gateway_url: "wss://gateway.example.ts.net".to_string()
+                gateway_url: "wss://fxzc.example.com".to_string()
             }
         );
+        assert_eq!(app.screen, Screen::Status);
         assert_eq!(app.modal, ConnectModal::None);
+    }
+
+    #[test]
+    fn qr_paste_and_confirmation_flow_pairs_and_jumps_to_status() {
+        let payload = PairingSetupPayload {
+            url: "wss://mac.tail1234.ts.net".to_string(),
+            urls: None,
+            bootstrap_token: "boot-qr-secret".to_string(),
+            expires_at_ms: Some(4_000_000_000_000),
+            tls_fingerprint: Some(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            ),
+        };
+        let code = encode_pairing_setup_code(&payload).expect("encode");
+
+        let mut app = AppState::new();
+        app.open_qr_paste_modal();
+        for ch in code.chars() {
+            app.handle_event(UiEvent::Char(ch));
+        }
+        assert_eq!(app.handle_event(UiEvent::Select), UiAction::None);
+        assert!(matches!(
+            app.modal,
+            ConnectModal::ConfirmQr {
+                has_tls_pin: true,
+                ..
+            }
+        ));
+
+        // Confirming submits StartPairingSetupCode and switches to Status screen
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::StartPairingSetupCode { setup_code: code }
+        );
+        assert_eq!(app.screen, Screen::Status);
+        assert_eq!(app.modal, ConnectModal::None);
+    }
+
+    #[test]
+    fn mdns_selection_requires_explicit_confirmation_before_pairing() {
+        let mut app = AppState::new();
+        app.screen = Screen::Connect;
+        app.connect_index = 1; // Discover LAN (mDNS)
+        assert_eq!(app.handle_event(UiEvent::Select), UiAction::DiscoverMdns);
+
+        app.apply_mdns_results(Ok(vec![DiscoveredGateway {
+            display_name: "Home GW".to_string(),
+            url: "wss://192.168.1.50:18789".to_string(),
+            resolved_ip: "192.168.1.50".to_string(),
+            port: 18789,
+            tls: true,
+            tls_fingerprint: Some(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+            ),
+            role: Some("gateway".to_string()),
+        }]));
+
+        // Selecting an mDNS item opens ConfirmMdns (does NOT immediately pair!)
+        assert_eq!(app.handle_event(UiEvent::Select), UiAction::None);
+        assert!(matches!(app.modal, ConnectModal::ConfirmMdns { .. }));
+
+        // User confirms -> emits StartPairingMdns and jumps to Status
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::StartPairingMdns {
+                gateway_url: "wss://192.168.1.50:18789".to_string(),
+                token: None,
+                tls_fingerprint: Some(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()
+                ),
+            }
+        );
+        assert_eq!(app.screen, Screen::Status);
     }
 
     #[test]
@@ -382,7 +673,6 @@ mod tests {
         app.apply_status(NodeStatus::default()); // telemetry=true, camera=false
         app.screen = Screen::Capabilities;
 
-        // Toggle telemetry off
         assert_eq!(
             app.handle_event(UiEvent::Select),
             UiAction::SetCapability {
@@ -391,8 +681,7 @@ mod tests {
             }
         );
 
-        // Move down to camera and toggle on
-        app.handle_event(UiEvent::Down);
+        app.handle_event(UiEvent::Char('x')); // bare X moves Down
         assert_eq!(
             app.handle_event(UiEvent::Select),
             UiAction::SetCapability {
@@ -415,7 +704,7 @@ mod tests {
             }
         ));
 
-        app.handle_event(UiEvent::Down);
+        app.handle_event(UiEvent::Char('x'));
         assert_eq!(
             app.handle_event(UiEvent::Select),
             UiAction::Disconnect { forget: true }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "sim")]
-use clawzero_common::ipc::{IpcResponse, NodeStatus};
+use clawzero_common::ipc::{DiscoveredGateway, IpcResponse, NodeStatus};
 #[cfg(feature = "sim")]
 use clawzero_common::ipc_client::IpcClient;
 #[cfg(feature = "sim")]
@@ -79,6 +79,7 @@ pub async fn run_sim(client: IpcClient) {
         }
     });
 
+    let (mdns_tx, mut mdns_rx) = mpsc::channel::<Result<Vec<DiscoveredGateway>, String>>(2);
     let mut app = AppState::new();
     let mut canvas = Canvas::new();
     let mut fb_buf = vec![0u32; win_w * win_h];
@@ -90,6 +91,9 @@ pub async fn run_sim(client: IpcClient) {
                 Ok(status) => app.apply_status(status),
                 Err(err) => app.apply_daemon_error(err),
             }
+        }
+        while let Ok(mdns_res) = mdns_rx.try_recv() {
+            app.apply_mdns_results(mdns_res);
         }
 
         let mut events = Vec::new();
@@ -108,6 +112,20 @@ pub async fn run_sim(client: IpcClient) {
             match app.handle_event(ev) {
                 UiAction::None => {}
                 UiAction::Quit => return,
+                UiAction::StartQrScan => {
+                    app.open_qr_paste_modal();
+                }
+                UiAction::DiscoverMdns => {
+                    let disc_client = action_client.clone();
+                    let tx = mdns_tx.clone();
+                    tokio::spawn(async move {
+                        let res = disc_client
+                            .discover_gateways(Some(2_500))
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(res).await;
+                    });
+                }
                 UiAction::StartPairing { gateway_url } => {
                     match action_client
                         .start_pairing(None, Some(gateway_url), None)
@@ -115,6 +133,46 @@ pub async fn run_sim(client: IpcClient) {
                     {
                         Ok(IpcResponse::Ok { message }) => {
                             app.set_toast(message.unwrap_or_else(|| "Pairing started".to_string()));
+                        }
+                        Ok(IpcResponse::Error { message, .. }) => app.set_toast(message),
+                        Ok(_) => {}
+                        Err(err) => app.set_toast(format!("IPC error: {err}")),
+                    }
+                }
+                UiAction::StartPairingSetupCode { setup_code } => {
+                    match action_client
+                        .start_pairing(Some(setup_code), None, None)
+                        .await
+                    {
+                        Ok(IpcResponse::Ok { message }) => {
+                            app.set_toast(
+                                message.unwrap_or_else(|| "QR pairing started".to_string()),
+                            );
+                        }
+                        Ok(IpcResponse::Error { message, .. }) => app.set_toast(message),
+                        Ok(_) => {}
+                        Err(err) => app.set_toast(format!("IPC error: {err}")),
+                    }
+                }
+                UiAction::StartPairingMdns {
+                    gateway_url,
+                    token,
+                    tls_fingerprint,
+                } => {
+                    match action_client
+                        .start_pairing_with_pin(
+                            None,
+                            Some(gateway_url),
+                            token,
+                            tls_fingerprint,
+                            true,
+                        )
+                        .await
+                    {
+                        Ok(IpcResponse::Ok { message }) => {
+                            app.set_toast(
+                                message.unwrap_or_else(|| "LAN pairing started".to_string()),
+                            );
                         }
                         Ok(IpcResponse::Error { message, .. }) => app.set_toast(message),
                         Ok(_) => {}

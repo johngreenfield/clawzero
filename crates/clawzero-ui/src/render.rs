@@ -1,4 +1,4 @@
-use clawzero_common::ipc::ConnectionState;
+use clawzero_common::ipc::{ConnectionState, DiscoveredGateway};
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
     mono_font::{
@@ -253,6 +253,28 @@ fn draw_connect_screen(state: &AppState, canvas: &mut Canvas) {
         ConnectModal::ManualUrl { buffer, error } => {
             draw_manual_url_modal(canvas, buffer, error.as_deref());
         }
+        ConnectModal::QrPaste { buffer, error } => {
+            draw_qr_paste_modal(canvas, buffer, error.as_deref());
+        }
+        ConnectModal::ConfirmQr {
+            url, has_tls_pin, ..
+        } => {
+            draw_confirm_qr_modal(canvas, url, *has_tls_pin);
+        }
+        ConnectModal::MdnsDiscover {
+            scanning,
+            gateways,
+            selected,
+            error,
+        } => {
+            draw_mdns_discover_modal(canvas, *scanning, gateways, *selected, error.as_deref());
+        }
+        ConnectModal::ConfirmMdns {
+            gateway,
+            token_buffer,
+        } => {
+            draw_confirm_mdns_modal(canvas, gateway, token_buffer);
+        }
         ConnectModal::ConfirmDisconnect { forget_selected } => {
             draw_disconnect_modal(canvas, *forget_selected);
         }
@@ -383,6 +405,286 @@ fn draw_manual_url_modal(canvas: &mut Canvas, buffer: &str, error: Option<&str>)
     .draw(canvas);
 }
 
+fn draw_qr_paste_modal(canvas: &mut Canvas, buffer: &str, error: Option<&str>) {
+    let box_rect = Rectangle::new(Point::new(12, 32), Size::new(DISPLAY_WIDTH - 24, 108));
+    let _ = box_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(PANEL_BG)
+                .stroke_color(ACCENT_CYAN)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(canvas);
+
+    let title_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+    let _ = Text::with_baseline(
+        "Paste openclaw qr Setup Code",
+        Point::new(20, 40),
+        title_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let input_rect = Rectangle::new(Point::new(20, 58), Size::new(DISPLAY_WIDTH - 40, 20));
+    let _ = input_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(BG_COLOR)
+                .stroke_color(BORDER_COLOR)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(canvas);
+
+    let visible = tail_str(buffer, 42);
+    let input_style = MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY);
+    let _ = Text::with_baseline(
+        &format!("{visible}_"),
+        Point::new(24, 63),
+        input_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    if let Some(err) = error {
+        let err_style = MonoTextStyle::new(&FONT_5X8, BADGE_OFFLINE);
+        let _ = Text::with_baseline(
+            &truncate_str(err, 52),
+            Point::new(20, 86),
+            err_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    }
+
+    let hint_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let _ = Text::with_baseline(
+        "Enter: Decode   Bksp: Del   ESC: Cancel",
+        Point::new(20, 124),
+        hint_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+}
+
+fn draw_confirm_qr_modal(canvas: &mut Canvas, url: &str, has_tls_pin: bool) {
+    let box_rect = Rectangle::new(Point::new(14, 34), Size::new(DISPLAY_WIDTH - 28, 102));
+    let _ = box_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(PANEL_BG)
+                .stroke_color(BADGE_ONLINE)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(canvas);
+
+    let title_style = MonoTextStyle::new(&FONT_6X10, BADGE_ONLINE);
+    let _ = Text::with_baseline(
+        "QR Decoded — Confirm Pairing",
+        Point::new(22, 42),
+        title_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let val_style = MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY);
+    let _ = Text::with_baseline(
+        &truncate_str(url, 44),
+        Point::new(22, 62),
+        val_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let pin_text = if has_tls_pin {
+        "TLS Pin: SHA-256 pinned"
+    } else {
+        "TLS Pin: system roots / LAN"
+    };
+    let pin_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
+    let _ =
+        Text::with_baseline(pin_text, Point::new(22, 82), pin_style, Baseline::Top).draw(canvas);
+
+    let hint_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let _ = Text::with_baseline(
+        "Enter: Pair now   ESC: Cancel",
+        Point::new(22, 118),
+        hint_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+}
+
+fn draw_mdns_discover_modal(
+    canvas: &mut Canvas,
+    scanning: bool,
+    gateways: &[DiscoveredGateway],
+    selected: usize,
+    error: Option<&str>,
+) {
+    let box_rect = Rectangle::new(Point::new(10, 26), Size::new(DISPLAY_WIDTH - 20, 120));
+    let _ = box_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(PANEL_BG)
+                .stroke_color(ACCENT_CYAN)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(canvas);
+
+    let title_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+    let title = if scanning {
+        "Discovering LAN Gateways..."
+    } else {
+        "LAN Gateways (_openclaw-gw)"
+    };
+    let _ = Text::with_baseline(title, Point::new(18, 34), title_style, Baseline::Top).draw(canvas);
+
+    let body_style = MonoTextStyle::new(&FONT_5X8, TEXT_PRIMARY);
+    if scanning {
+        let _ = Text::with_baseline(
+            "Browsing _openclaw-gw._tcp.local. (2.5s)...",
+            Point::new(18, 58),
+            body_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else if let Some(err) = error {
+        let err_style = MonoTextStyle::new(&FONT_5X8, BADGE_OFFLINE);
+        let _ = Text::with_baseline(
+            &truncate_str(err, 52),
+            Point::new(18, 58),
+            err_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else if gateways.is_empty() {
+        let _ = Text::with_baseline(
+            "No OpenClaw Gateways found on LAN.",
+            Point::new(18, 58),
+            body_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else {
+        let mut y = 50;
+        for (idx, gw) in gateways.iter().take(4).enumerate() {
+            let is_sel = idx == selected;
+            if is_sel {
+                let _ = Rectangle::new(Point::new(14, y - 2), Size::new(DISPLAY_WIDTH - 28, 18))
+                    .into_styled(PrimitiveStyle::with_fill(SEL_BG))
+                    .draw(canvas);
+            }
+            let prefix = if is_sel { "> " } else { "  " };
+            let line = format!(
+                "{prefix}{} ({}:{})",
+                truncate_str(&gw.display_name, 16),
+                gw.resolved_ip,
+                gw.port
+            );
+            let st = MonoTextStyle::new(&FONT_5X8, if is_sel { ACCENT_CYAN } else { TEXT_PRIMARY });
+            let _ = Text::with_baseline(
+                &truncate_str(&line, 54),
+                Point::new(16, y),
+                st,
+                Baseline::Top,
+            )
+            .draw(canvas);
+            y += 20;
+        }
+    }
+
+    let hint_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let _ = Text::with_baseline(
+        "F/X:Move   Enter:Inspect   ESC:Cancel",
+        Point::new(18, 134),
+        hint_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+}
+
+fn draw_confirm_mdns_modal(canvas: &mut Canvas, gw: &DiscoveredGateway, token_buffer: &str) {
+    let box_rect = Rectangle::new(Point::new(10, 24), Size::new(DISPLAY_WIDTH - 20, 124));
+    let _ = box_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(PANEL_BG)
+                .stroke_color(BADGE_PAIRING)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(canvas);
+
+    let title_style = MonoTextStyle::new(&FONT_6X10, BADGE_PAIRING);
+    let _ = Text::with_baseline(
+        &truncate_str(&format!("Confirm: {}", gw.display_name), 44),
+        Point::new(18, 30),
+        title_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let info_style = MonoTextStyle::new(&FONT_5X8, TEXT_PRIMARY);
+    let _ = Text::with_baseline(
+        &truncate_str(&format!("URL: {}", gw.url), 54),
+        Point::new(18, 46),
+        info_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let fp_str = match gw.tls_fingerprint.as_deref() {
+        Some(fp) => format!("TLS SHA256: {}..{}", &fp[..12], &fp[fp.len() - 8..]),
+        None if gw.tls => "TLS: system roots (no pin)".to_string(),
+        None => "Transport: LAN plaintext ws://".to_string(),
+    };
+    let fp_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
+    let _ = Text::with_baseline(&fp_str, Point::new(18, 58), fp_style, Baseline::Top).draw(canvas);
+
+    let tok_label = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let _ = Text::with_baseline(
+        "Optional shared token (leave blank if none):",
+        Point::new(18, 76),
+        tok_label,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let input_rect = Rectangle::new(Point::new(18, 88), Size::new(DISPLAY_WIDTH - 36, 18));
+    let _ = input_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(BG_COLOR)
+                .stroke_color(BORDER_COLOR)
+                .stroke_width(1)
+                .build(),
+        )
+        .draw(canvas);
+
+    let masked: String = "*".repeat(token_buffer.len().min(36));
+    let input_style = MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY);
+    let _ = Text::with_baseline(
+        &format!("{masked}_"),
+        Point::new(22, 92),
+        input_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let hint_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let _ = Text::with_baseline(
+        "Enter:Confirm Pair   Bksp:Del   ESC:Cancel",
+        Point::new(18, 134),
+        hint_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+}
+
 fn draw_disconnect_modal(canvas: &mut Canvas, forget_selected: bool) {
     let box_rect = Rectangle::new(Point::new(24, 40), Size::new(DISPLAY_WIDTH - 48, 92));
     let box_style = PrimitiveStyleBuilder::new()
@@ -485,9 +787,14 @@ fn draw_footer_bar(state: &AppState, canvas: &mut Canvas) {
     .draw(canvas);
 
     let hint = match state.modal {
-        ConnectModal::ManualUrl { .. } => "Type URL   Enter:Submit   Bksp:Del   ESC:Back",
-        ConnectModal::ConfirmDisconnect { .. } => "^/v:Option   Enter:Confirm   ESC:Cancel",
-        ConnectModal::None => "</>:Tab  ^/v:Move  Enter:Select  ESC:Exit",
+        ConnectModal::ManualUrl { .. } | ConnectModal::QrPaste { .. } => {
+            "Type text   Enter:Submit   Bksp:Del   ESC:Back"
+        }
+        ConnectModal::ConfirmQr { .. } => "Enter:Confirm Pair   ESC:Cancel",
+        ConnectModal::MdnsDiscover { .. } => "F/X:Move   Enter:Inspect   ESC:Cancel",
+        ConnectModal::ConfirmMdns { .. } => "Optional token   Enter:Confirm   ESC:Cancel",
+        ConnectModal::ConfirmDisconnect { .. } => "F/X:Option   Enter:Confirm   ESC:Cancel",
+        ConnectModal::None => "Z/C:Tab  F/X:Move  Enter:Sel  ESC:Exit",
     };
     let style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
     let _ =

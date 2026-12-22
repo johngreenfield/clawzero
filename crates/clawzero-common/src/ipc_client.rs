@@ -5,7 +5,8 @@ use tokio::time::timeout;
 
 use crate::error::ClawZeroError;
 use crate::ipc::{
-    Capability, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, MAX_IPC_LINE_BYTES,
+    Capability, DiscoveredGateway, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
+    MAX_IPC_LINE_BYTES,
 };
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -123,6 +124,31 @@ impl IpcClient {
         }
     }
 
+    /// Browse LAN `_openclaw-gw._tcp.local.` Gateways via the daemon's hardened mDNS browser.
+    pub async fn discover_gateways(
+        &self,
+        timeout_ms: Option<u64>,
+    ) -> Result<Vec<DiscoveredGateway>, ClawZeroError> {
+        let browse_ms = timeout_ms.unwrap_or(2_500).clamp(500, 5_000);
+        let client = self
+            .clone()
+            .with_timeout(Duration::from_millis(browse_ms + 3_000));
+        match client
+            .request(&IpcRequest::DiscoverGateways {
+                timeout_ms: Some(browse_ms),
+            })
+            .await?
+        {
+            IpcResponse::DiscoveredGateways { gateways } => Ok(gateways),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to discover_gateways: {other:?}"
+            ))),
+        }
+    }
+
     /// Request Gateway pairing via either an `openclaw qr` setup code or manual URL + optional token.
     pub async fn start_pairing(
         &self,
@@ -130,10 +156,25 @@ impl IpcClient {
         gateway_url: Option<String>,
         token: Option<String>,
     ) -> Result<IpcResponse, ClawZeroError> {
+        self.start_pairing_with_pin(setup_code, gateway_url, token, None, false)
+            .await
+    }
+
+    /// Request Gateway pairing with an optional TLS fingerprint and mDNS provenance flag.
+    pub async fn start_pairing_with_pin(
+        &self,
+        setup_code: Option<String>,
+        gateway_url: Option<String>,
+        token: Option<String>,
+        tls_fingerprint: Option<String>,
+        from_mdns: bool,
+    ) -> Result<IpcResponse, ClawZeroError> {
         self.request(&IpcRequest::StartPairing {
             setup_code,
             gateway_url,
             token,
+            tls_fingerprint,
+            from_mdns,
         })
         .await
     }

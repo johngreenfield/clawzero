@@ -1,10 +1,11 @@
 pub mod camera;
+pub mod discovery;
 pub mod gateway;
 pub mod telemetry;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::error::ClawZeroError;
@@ -14,7 +15,9 @@ use clawzero_common::ipc::{
     MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
-use clawzero_common::transport::{decode_pairing_setup_code, validate_gateway_url};
+use clawzero_common::transport::{
+    decode_pairing_setup_code, normalize_tls_fingerprint, validate_gateway_url,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex};
 
@@ -130,6 +133,16 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             let guard = state.lock().await;
             IpcResponse::Status(guard.status_snapshot())
         }
+        IpcRequest::DiscoverGateways { timeout_ms } => {
+            let dur = Duration::from_millis(timeout_ms.unwrap_or(2_500).clamp(500, 5_000));
+            match discovery::discover_lan_gateways(dur).await {
+                Ok(gateways) => IpcResponse::DiscoveredGateways { gateways },
+                Err(err) => IpcResponse::Error {
+                    code: "discovery_failed".to_string(),
+                    message: err.to_string(),
+                },
+            }
+        }
         IpcRequest::SetCapability {
             capability,
             enabled,
@@ -156,8 +169,10 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             setup_code,
             gateway_url,
             token,
+            tls_fingerprint,
+            from_mdns,
         } => {
-            let (resolved_url, bootstrap_token, shared_token, tls_fingerprint) =
+            let (resolved_url, bootstrap_token, shared_token, requested_pin) =
                 if let Some(code) = setup_code {
                     match decode_pairing_setup_code(&code, None, false) {
                         Ok(payload) => (
@@ -179,7 +194,21 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                             let clean_tok = token
                                 .map(|t| t.trim().to_string())
                                 .filter(|t| !t.is_empty());
-                            (valid, None, clean_tok, None)
+                            let clean_pin = match tls_fingerprint {
+                                Some(ref fp) if !fp.trim().is_empty() => {
+                                    match normalize_tls_fingerprint(fp) {
+                                        Ok(norm) => Some(norm),
+                                        Err(err) => {
+                                            return IpcResponse::Error {
+                                                code: "invalid_tls_fingerprint".to_string(),
+                                                message: err.to_string(),
+                                            };
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            };
+                            (valid, None, clean_tok, clean_pin)
                         }
                         Err(err) => {
                             return IpcResponse::Error {
@@ -203,7 +232,16 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             }
             guard.config.gateway_url = Some(resolved_url.clone());
             guard.credentials.gateway_url = Some(resolved_url.clone());
-            guard.credentials.tls_fingerprint = tls_fingerprint.clone();
+
+            // CVE-2026-26327: never silently overwrite an existing stored TLS pin from an mDNS hint
+            // when re-connecting to the same Gateway URL.
+            let effective_pin =
+                if from_mdns && !url_changed && guard.credentials.tls_fingerprint.is_some() {
+                    guard.credentials.tls_fingerprint.clone()
+                } else {
+                    guard.credentials.tls_fingerprint = requested_pin.clone();
+                    requested_pin
+                };
 
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
                 return IpcResponse::Error {
@@ -222,7 +260,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 gateway_url: resolved_url.clone(),
                 bootstrap_token,
                 shared_token,
-                tls_fingerprint,
+                tls_fingerprint: effective_pin,
             });
 
             IpcResponse::Ok {
@@ -464,5 +502,66 @@ pub async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cve_2026_26327_mdns_cannot_overwrite_stored_tls_pin() {
+        let dir = std::env::temp_dir().join(format!("clawzero-pin-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("config.json");
+        let cred_path = dir.join("credentials.json");
+
+        let original_pin = "1111111111111111111111111111111111111111111111111111111111111111";
+        let spoofed_pin = "2222222222222222222222222222222222222222222222222222222222222222";
+
+        let state = Arc::new(Mutex::new(
+            DaemonState::load(cfg_path, cred_path.clone()).expect("load state"),
+        ));
+
+        // First pair sets the legitimate TLS pin.
+        let res1 = handle_request(
+            &state,
+            IpcRequest::StartPairing {
+                setup_code: None,
+                gateway_url: Some("wss://192.168.1.50:18789".to_string()),
+                token: None,
+                tls_fingerprint: Some(original_pin.to_string()),
+                from_mdns: false,
+            },
+        )
+        .await;
+        assert!(matches!(res1, IpcResponse::Ok { .. }));
+        assert_eq!(
+            state.lock().await.credentials().tls_fingerprint.as_deref(),
+            Some(original_pin)
+        );
+
+        // Subsequent mDNS-sourced pairing for the same URL with a different TXT fingerprint
+        // MUST NOT overwrite the stored TLS pin.
+        let res2 = handle_request(
+            &state,
+            IpcRequest::StartPairing {
+                setup_code: None,
+                gateway_url: Some("wss://192.168.1.50:18789".to_string()),
+                token: None,
+                tls_fingerprint: Some(spoofed_pin.to_string()),
+                from_mdns: true,
+            },
+        )
+        .await;
+        assert!(matches!(res2, IpcResponse::Ok { .. }));
+        assert_eq!(
+            state.lock().await.credentials().tls_fingerprint.as_deref(),
+            Some(original_pin),
+            "mDNS TXT gatewayTlsSha256 must never silently overwrite an existing stored TLS pin"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

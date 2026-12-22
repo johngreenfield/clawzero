@@ -280,3 +280,19 @@ Verified against upstream `src/cli/nodes-camera.ts` (`parseCameraSnapPayload`), 
 - **On-device capture & size guard:**
   - Invokes `/usr/bin/rpicam-still --immediate --nopreview --width <W> --height <H> --quality <Q> -o -` (stdout capture, zero SD card writes; overridable via `CLAWZERO_CAMERA_BIN` for testing).
   - Pre-flight verified as `clawzero:video`: `/dev/video*`, `/dev/media*`, and `/dev/dma_heap/*` are `root:video` (`0660`); 640×480 @ q75 produces ~48 KB JPEG (~64 KB base64), well under the 180 KiB / 200 KiB payload cap.
+
+### 4.9 LAN mDNS/DNS-SD Discovery & CVE-2026-26327 Hardening
+
+- **Service Type:** `_openclaw-gw._tcp.local.` (browsed via pure-Rust `mdns-sd`, zero Avahi C dependency, bounded 2.5–3s window exposed via IPC `discover_gateways` and `clawzero-ui --discover`).
+- **Bonjour Instance Names:** Decode decimal `\DDD` Bonjour escape sequences (UTF-8 aware) for clean display.
+- **TXT Record Hints:** `role`, `displayName`, `gatewayTls`, `gatewayTlsSha256`, `lanHost`, `gatewayPort`.
+- **CVE-2026-26327 Security Rules (Mandatory):**
+  1. **SRV + A/AAAA Routing Only:** Candidate WebSocket URLs MUST be constructed strictly from the resolved SRV target's A/AAAA IP address and SRV port — **never** from untrusted TXT `lanHost`, `tailnetDns`, or `gatewayPort`.
+  2. **TLS & Transport Validation:** Default to `wss://` when `gatewayTls=1` (or `gatewayTlsSha256` is advertised); allow `ws://` only when the resolved IP passes `validate_gateway_url` (RFC1918 / loopback / link-local / `.local`).
+  3. **No Silent Pin Overwrite:** Never silently auto-connect to discovered services and **never** overwrite an existing persisted `tls_fingerprint` for a paired Gateway from an untrusted mDNS TXT record.
+  4. **Explicit User Confirmation:** Always display resolved IP/host, port, scheme, and any advertised SHA-256 fingerprint in the UI and require explicit user confirmation before initiating pairing.
+
+### 4.10 IMX219 Live QR Scanner & Keyboard Ergonomics
+
+- **QR Viewfinder (`device` feature):** Spawns `/usr/bin/rpicam-vid --nopreview --codec yuv420 --width 640 --height 360 --framerate 5 -t 0 -o -` (stderr redirected to `/dev/null`, overridable via `CLAWZERO_QR_VID_BIN`), renders the downsampled 640×360 Y-plane directly onto the 320×170 framebuffer with a centered aiming reticle, decodes via pure-Rust `rqrr` + `decode_pairing_setup_code`, and immediately terminates & reaps `rpicam-vid` on decode, `ESC`, or `SIGTERM`/`SIGINT` so the camera is never left locked.
+- **Cardputer Zero No-Fn Navigation:** On non-text screens and confirmation modals, bare `F` = Up, `X` = Down, `Z` = Left/TabPrev, `C` = Right/TabNext (alongside Arrow keys, `Tab`, and `1`/`2`/`3`). Inside text input modals (Manual URL / QR paste / token), `F`/`X`/`Z`/`C` type literal characters.

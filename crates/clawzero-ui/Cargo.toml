@@ -16,8 +16,12 @@ device = ["dep:framebuffer", "dep:evdev"]
 clawzero-common.workspace = true
 embedded-graphics.workspace = true
 minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
+rqrr.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+qrcode.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = { version = "0.12", optional = true }
