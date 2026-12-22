@@ -444,7 +444,7 @@ mod platform {
 
     fn read_root_storage() -> Option<StorageStatus> {
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(b"/\0".as_ptr().cast(), &mut st) };
+        let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut st) };
         if rc != 0 {
             return None;
         }
