@@ -35,11 +35,13 @@ fn test_endpoint(dir: &std::path::Path) -> IpcEndpoint {
 async fn ipc_round_trip_and_config_persistence_across_restarts() {
     let dir = temp_test_dir("ipc-roundtrip");
     let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
     let endpoint_cfg = test_endpoint(&dir);
 
     // --- First daemon instance ---
     let state = Arc::new(Mutex::new(
-        DaemonState::load(config_path.clone()).expect("load initial state"),
+        DaemonState::load(config_path.clone(), credentials_path.clone())
+            .expect("load initial state"),
     ));
     let server = IpcServer::bind(&endpoint_cfg, Arc::clone(&state))
         .await
@@ -66,9 +68,11 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     // 1. ping -> pong
     client.ping().await.expect("ping should return pong");
 
-    // 2. status -> default capabilities (telemetry=true, camera=false)
+    // 2. status -> default capabilities (telemetry=true, camera=false) + stable device_id
     let status = client.status().await.expect("initial status");
     assert_eq!(status.daemon_version, env!("CARGO_PKG_VERSION"));
+    let first_device_id = status.device_id.clone().expect("device_id present");
+    assert_eq!(first_device_id.len(), 64);
     assert_eq!(status.connection_state, ConnectionState::Disconnected);
     assert!(status.capabilities.telemetry_enabled);
     assert!(!status.capabilities.camera_enabled);
@@ -88,7 +92,13 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert!(updated.capabilities.camera_enabled);
     assert!(!updated.capabilities.telemetry_enabled);
 
-    // 4. start_pairing and disconnect stubs
+    // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect stub works
+    let rejected = client
+        .start_pairing(Some("ws://gateway.example.ts.net:18789".to_string()))
+        .await
+        .expect("start_pairing returns structured error");
+    assert!(matches!(rejected, IpcResponse::Error { .. }));
+
     let pair_resp = client
         .start_pairing(Some("wss://gateway.example.ts.net".to_string()))
         .await
@@ -116,7 +126,8 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
 
     // --- Second daemon instance (simulated restart) ---
     let state2 = Arc::new(Mutex::new(
-        DaemonState::load(config_path.clone()).expect("reload persisted state"),
+        DaemonState::load(config_path.clone(), credentials_path.clone())
+            .expect("reload persisted state"),
     ));
     let server2 = IpcServer::bind(&endpoint_cfg, Arc::clone(&state2))
         .await
@@ -127,6 +138,10 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
 
     let client2 = IpcClient::new(bound_ep2);
     let reloaded = client2.status().await.expect("status after restart");
+    assert_eq!(
+        reloaded.device_id.as_deref(),
+        Some(first_device_id.as_str())
+    );
     assert!(reloaded.capabilities.camera_enabled);
     assert!(!reloaded.capabilities.telemetry_enabled);
     assert_eq!(

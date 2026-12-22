@@ -9,6 +9,15 @@ pub enum ClawZeroError {
     #[error("ipc error: {0}")]
     Ipc(String),
 
+    #[error("crypto/identity error: {0}")]
+    Crypto(String),
+
+    #[error("transport security error: {0}")]
+    Transport(String),
+
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
     #[error("capability '{0}' is disabled")]
     CapabilityDisabled(String),
 

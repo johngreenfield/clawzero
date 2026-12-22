@@ -99,6 +99,8 @@ pub enum ConnectionState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub daemon_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
     pub uptime_secs: u64,
     pub connection_state: ConnectionState,
     pub gateway_url: Option<String>,
@@ -110,6 +112,7 @@ impl Default for NodeStatus {
     fn default() -> Self {
         Self {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            device_id: None,
             uptime_secs: 0,
             connection_state: ConnectionState::Disconnected,
             gateway_url: None,

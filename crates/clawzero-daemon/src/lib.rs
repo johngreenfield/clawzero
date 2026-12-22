@@ -4,11 +4,13 @@ use std::time::Instant;
 
 use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::error::ClawZeroError;
+use clawzero_common::identity::CredentialStore;
 use clawzero_common::ipc::{
     Capability, ConnectionState, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
     MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
+use clawzero_common::transport::validate_gateway_url;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{watch, Mutex};
 
@@ -17,17 +19,22 @@ use tokio::sync::{watch, Mutex};
 pub struct DaemonState {
     config: ClawZeroConfig,
     config_path: PathBuf,
+    credentials: CredentialStore,
+    credentials_path: PathBuf,
     started_at: Instant,
     connection_state: ConnectionState,
 }
 
 impl DaemonState {
-    /// Load persisted config from `config_path` (or defaults if missing) and initialize daemon state.
-    pub fn load(config_path: PathBuf) -> Result<Self, ClawZeroError> {
+    /// Load persisted config and Ed25519 credentials (creating a new identity if absent).
+    pub fn load(config_path: PathBuf, credentials_path: PathBuf) -> Result<Self, ClawZeroError> {
         let config = ClawZeroConfig::load(&config_path)?;
+        let credentials = CredentialStore::load_or_create(&credentials_path)?;
         Ok(Self {
             config,
             config_path,
+            credentials,
+            credentials_path,
             started_at: Instant::now(),
             connection_state: ConnectionState::Disconnected,
         })
@@ -37,9 +44,14 @@ impl DaemonState {
     pub fn status_snapshot(&self) -> NodeStatus {
         NodeStatus {
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            device_id: Some(self.credentials.device_id.clone()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             connection_state: self.connection_state,
-            gateway_url: self.config.gateway_url.clone(),
+            gateway_url: self
+                .credentials
+                .gateway_url
+                .clone()
+                .or_else(|| self.config.gateway_url.clone()),
             capabilities: self.config.capabilities.clone(),
             battery_percent: read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
@@ -50,6 +62,16 @@ impl DaemonState {
     /// Return the current configuration.
     pub fn config(&self) -> &ClawZeroConfig {
         &self.config
+    }
+
+    /// Return the loaded credential store (secrets are redacted in `Debug`).
+    pub fn credentials(&self) -> &CredentialStore {
+        &self.credentials
+    }
+
+    /// Return the path to the persisted credential store.
+    pub fn credentials_path(&self) -> &PathBuf {
+        &self.credentials_path
     }
 }
 
@@ -84,17 +106,26 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
         IpcRequest::StartPairing { gateway_url } => {
             let mut guard = state.lock().await;
             if let Some(url) = gateway_url {
-                let trimmed = url.trim();
-                if trimmed.is_empty() {
-                    return IpcResponse::Error {
-                        code: "invalid_gateway_url".to_string(),
-                        message: "gateway_url must not be empty".to_string(),
-                    };
-                }
-                guard.config.gateway_url = Some(trimmed.to_string());
+                let normalized = match validate_gateway_url(&url) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            code: "invalid_gateway_url".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                };
+                guard.config.gateway_url = Some(normalized.clone());
+                guard.credentials.gateway_url = Some(normalized);
                 if let Err(err) = guard.config.save_atomic(&guard.config_path) {
                     return IpcResponse::Error {
                         code: "config_save_failed".to_string(),
+                        message: err.to_string(),
+                    };
+                }
+                if let Err(err) = guard.credentials.save_atomic(&guard.credentials_path) {
+                    return IpcResponse::Error {
+                        code: "credentials_save_failed".to_string(),
                         message: err.to_string(),
                     };
                 }
