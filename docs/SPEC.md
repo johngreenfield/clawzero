@@ -122,7 +122,8 @@ Verified directly on a physical M5Stack Cardputer Zero (Raspberry Pi CM0, `aarch
 |---|---|---|
 | **User account** | Chosen at first boot (e.g., `john`, **not** hardcoded `pi`) | Do not assume a `pi` user exists on-device; `clawzero-daemon.service` should use a dedicated non-root system user (e.g., `clawzero` created in `postinst`) or `DynamicUser=yes` rather than hardcoding `pi`. |
 | **Hardware groups** | `video`, `audio`, `i2c`, `input`, `render`, `gpio`, `spi` | Available standard Linux groups for granting non-root hardware access to the daemon and UI. |
-| **Framebuffer** | `/dev/fb0` (`root:video`, mode `0660`), symlinked at `/dev/fb_lcd -> fb0` | Requires membership in the `video` group; 320×170 ST7789V RGB565 panel. |
+| **Framebuffer** | `/dev/fb0` (`root:video`, mode `0660`), symlinked at `/dev/fb_lcd -> fb0` | Verified live: `virtual_size = 320,170`, `bits_per_pixel = 16` (RGB565), `stride = 640` bytes/row. Requires membership in `video`. |
+| **Keyboard (`evdev`)** | Auto-detected `tca8418c` (observed at `/dev/input/event3`, `Handlers=sysrq kbd event3`) | Note: `vc4-hdmi` (`event0`) and `gpio_ir_recv` (`event2`) also register as `kbd`; auto-detection MUST prioritize `tca8418*` / full keyboards and skip HDMI/IR devices rather than grabbing `event0`. |
 | **Battery gauge sysfs** | `/sys/class/power_supply/bq27220-0` | BQ27220YZFR fuel gauge (`ti,bq27220`, I2C `@55`). Verified attributes: `capacity` (`%`), `status` (`Charging`/`Discharging`/`Full`), `voltage_now` (µV), `current_now` (µA), `temp` (tenths of °C, e.g. `259` = 25.9 °C), `health`, `cycle_count`, `time_to_full_now` (s). Auto-detected by matching `bq27220*` or `type == Battery`. |
 | **RTC clock sysfs** | `/sys/class/rtc/rtc0` | I2C RTC at `1-0032` (`date`, `time`, `since_epoch`). |
 | **Camera CLI** | `/usr/bin/rpicam-still` | Invoked as a subprocess with strict timeout and bounded resolution/JPEG quality for opt-in `camera.snap` (no `libcamera` C FFI). |

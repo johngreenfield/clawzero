@@ -9,12 +9,13 @@ description = "320x170 embedded-graphics Launcher UI for ClawZero on M5Stack Car
 
 [features]
 default = ["sim"]
-sim = []
+sim = ["dep:minifb"]
 device = ["dep:framebuffer", "dep:evdev"]
 
 [dependencies]
 clawzero-common.workspace = true
 embedded-graphics.workspace = true
+minifb = { version = "0.28", default-features = false, features = ["x11"], optional = true }
 serde_json.workspace = true
 tokio.workspace = true
 

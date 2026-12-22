@@ -1,92 +1,11 @@
+mod app;
+mod backend_device;
+mod backend_sim;
+mod render;
+mod surface;
+
 use clawzero_common::ipc::{Capability, IpcResponse};
 use clawzero_common::ipc_client::IpcClient;
-use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
-use embedded_graphics::{
-    mono_font::{ascii::FONT_6X10, MonoTextStyle},
-    pixelcolor::{raw::RawU16, Rgb565},
-    prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
-    text::{Baseline, Text},
-};
-
-/// In-memory 320x170 RGB565 surface used for rendering and cross-platform testing.
-struct MemorySurface {
-    width: u32,
-    height: u32,
-    pixels: Vec<u16>,
-}
-
-impl MemorySurface {
-    fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            pixels: vec![0; (width * height) as usize],
-        }
-    }
-
-    fn non_zero_pixels(&self) -> usize {
-        self.pixels.iter().filter(|&&px| px != 0).count()
-    }
-}
-
-impl OriginDimensions for MemorySurface {
-    fn size(&self) -> Size {
-        Size::new(self.width, self.height)
-    }
-}
-
-impl DrawTarget for MemorySurface {
-    type Color = Rgb565;
-    type Error = core::convert::Infallible;
-
-    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
-    where
-        I: IntoIterator<Item = Pixel<Self::Color>>,
-    {
-        for Pixel(point, color) in pixels {
-            if point.x >= 0
-                && point.y >= 0
-                && (point.x as u32) < self.width
-                && (point.y as u32) < self.height
-            {
-                let idx = (point.y as u32 * self.width + point.x as u32) as usize;
-                self.pixels[idx] = RawU16::from(color).into_inner();
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Render the v0.1 ClawZero placeholder frame onto any `Rgb565` `DrawTarget`.
-fn render_splash<D>(target: &mut D) -> Result<(), D::Error>
-where
-    D: DrawTarget<Color = Rgb565>,
-{
-    Rectangle::new(Point::zero(), Size::new(DISPLAY_WIDTH, DISPLAY_HEIGHT))
-        .into_styled(PrimitiveStyle::with_fill(Rgb565::new(2, 4, 8)))
-        .draw(target)?;
-
-    let text_style = MonoTextStyle::new(&FONT_6X10, Rgb565::WHITE);
-    Text::with_baseline(
-        "ClawZero v0.1",
-        Point::new(16, 16),
-        text_style,
-        Baseline::Top,
-    )
-    .draw(target)?;
-    Ok(())
-}
-
-#[cfg(all(feature = "device", target_os = "linux"))]
-fn backend_name() -> &'static str {
-    "linux-device-fb0"
-}
-
-#[cfg(not(all(feature = "device", target_os = "linux")))]
-fn backend_name() -> &'static str {
-    "simulator"
-}
 
 fn looks_like_ws_url(input: &str) -> bool {
     let lower = input.trim().to_ascii_lowercase();
@@ -96,8 +15,9 @@ fn looks_like_ws_url(input: &str) -> bool {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let client = IpcClient::from_env();
+
     if let Some(flag) = args.get(1).map(String::as_str) {
-        let client = IpcClient::from_env();
         match flag {
             "--ping" => match client.ping().await {
                 Ok(()) => {
@@ -214,31 +134,33 @@ async fn main() {
                     }
                 }
             }
-            _ => {}
+            other => {
+                eprintln!(
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --pair, --set-capability, --disconnect"
+                );
+                std::process::exit(2);
+            }
         }
     }
 
-    let mut surface = MemorySurface::new(DISPLAY_WIDTH, DISPLAY_HEIGHT);
-    let _ = render_splash(&mut surface);
-    println!(
-        "clawzero-ui v{} ({}) rendered {}x{} frame ({} lit pixels)",
-        env!("CARGO_PKG_VERSION"),
-        backend_name(),
-        DISPLAY_WIDTH,
-        DISPLAY_HEIGHT,
-        surface.non_zero_pixels()
-    );
+    run_interactive_ui(client).await;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+async fn run_interactive_ui(client: IpcClient) {
+    #[cfg(all(feature = "device", target_os = "linux"))]
+    {
+        backend_device::run_device(client).await;
+    }
 
-    #[test]
-    fn splash_renders_into_320x170_surface() {
-        let mut surface = MemorySurface::new(DISPLAY_WIDTH, DISPLAY_HEIGHT);
-        render_splash(&mut surface).expect("render splash");
-        assert_eq!(surface.size(), Size::new(320, 170));
-        assert!(surface.non_zero_pixels() > 0);
+    #[cfg(all(feature = "sim", not(all(feature = "device", target_os = "linux"))))]
+    {
+        backend_sim::run_sim(client).await;
+    }
+
+    #[cfg(not(any(feature = "sim", all(feature = "device", target_os = "linux"))))]
+    {
+        let _ = client;
+        eprintln!("clawzero-ui: built without 'sim' or 'device' UI backend feature");
+        std::process::exit(1);
     }
 }
