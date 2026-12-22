@@ -61,6 +61,9 @@ pub struct HardwareOverrides {
     /// Override for `/usr/bin/rpicam-still` camera CLI binary (or `"mock"` for testing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_bin: Option<String>,
+    /// Camera rotation in degrees for `rpicam-still` (`0` or `180`; defaults to `180` on Cardputer Zero).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_rotation: Option<u16>,
 }
 
 impl ClawZeroConfig {

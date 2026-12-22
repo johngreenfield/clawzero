@@ -8,8 +8,14 @@ use serde::{Deserialize, Serialize};
 /// Set to `"mock"` in tests to return a deterministic valid JPEG without physical camera hardware.
 pub const CAMERA_BIN_ENV: &str = "CLAWZERO_CAMERA_BIN";
 
+/// Environment variable overriding `rpicam-still` rotation (`0` or `180`).
+pub const CAMERA_ROTATION_ENV: &str = "CLAWZERO_CAMERA_ROTATION";
+
 /// Default Raspberry Pi / Cardputer Zero camera capture CLI.
 pub const DEFAULT_CAMERA_BIN: &str = "/usr/bin/rpicam-still";
+
+/// Default IMX219 rotation on the Cardputer Zero (sensor is physically mounted 180° rotated).
+pub const DEFAULT_CAMERA_ROTATION: u16 = 180;
 
 /// Default capture width (matches IMX219 native 640x480 4:3 sensor mode).
 pub const DEFAULT_CAPTURE_WIDTH: u32 = 640;
@@ -194,14 +200,71 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+/// Resolve and validate `rpicam-still` rotation (`0` or `180`).
+///
+/// Precedence: `CLAWZERO_CAMERA_ROTATION` env override -> `config.json` `camera_rotation` -> `180`.
+pub fn resolve_camera_rotation(
+    config_rotation: Option<u16>,
+    env_override: Option<&str>,
+) -> Result<u16, CameraError> {
+    let raw = if let Some(env_str) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        env_str.parse::<u16>().map_err(|_| {
+            CameraError::InvalidParams(format!(
+                "invalid {CAMERA_ROTATION_ENV}='{env_str}'; expected 0 or 180"
+            ))
+        })?
+    } else if let Some(cfg_val) = config_rotation {
+        cfg_val
+    } else {
+        DEFAULT_CAMERA_ROTATION
+    };
+
+    match raw {
+        0 | 180 => Ok(raw),
+        other => Err(CameraError::InvalidParams(format!(
+            "unsupported camera_rotation {other}; expected 0 or 180"
+        ))),
+    }
+}
+
+/// Build the exact CLI argument list for `rpicam-still` stdout JPEG capture.
+pub fn build_rpicam_still_args(opts: ResolvedSnapOptions, rotation: u16) -> Vec<String> {
+    let mut args = vec![
+        "--nopreview".to_string(),
+        "--rotation".to_string(),
+        rotation.to_string(),
+        "--width".to_string(),
+        opts.width.to_string(),
+        "--height".to_string(),
+        opts.height.to_string(),
+        "--quality".to_string(),
+        opts.quality.to_string(),
+    ];
+
+    if opts.delay_ms == 0 {
+        args.push("--immediate".to_string());
+    } else {
+        args.push("--timeout".to_string());
+        args.push(opts.delay_ms.to_string());
+    }
+
+    // Write JPEG directly to stdout (avoids SD card writes).
+    args.push("-o".to_string());
+    args.push("-".to_string());
+    args
+}
+
 /// Capture a JPEG snapshot using `rpicam-still` on Linux (or deterministic mock on non-Linux / test override).
 pub async fn capture_camera_snap(
     params_json: Option<&str>,
     capture_timeout: Duration,
     bin_override: Option<&str>,
+    rotation_override: Option<u16>,
 ) -> Result<CameraSnapPayload, CameraError> {
     let opts = CameraSnapParams::parse_and_resolve(params_json)?;
-    let raw_jpeg = capture_raw_jpeg(opts, capture_timeout, bin_override).await?;
+    let env_rot = std::env::var(CAMERA_ROTATION_ENV).ok();
+    let rotation = resolve_camera_rotation(rotation_override, env_rot.as_deref())?;
+    let raw_jpeg = capture_raw_jpeg(opts, rotation, capture_timeout, bin_override).await?;
 
     if raw_jpeg.len() < 4 || raw_jpeg[0] != 0xFF || raw_jpeg[1] != 0xD8 {
         return Err(CameraError::Unavailable(
@@ -231,6 +294,7 @@ pub async fn capture_camera_snap(
 #[cfg(target_os = "linux")]
 async fn capture_raw_jpeg(
     opts: ResolvedSnapOptions,
+    rotation: u16,
     capture_timeout: Duration,
     bin_override: Option<&str>,
 ) -> Result<Vec<u8>, CameraError> {
@@ -252,23 +316,7 @@ async fn capture_raw_jpeg(
     }
 
     let mut cmd = Command::new(&bin);
-    cmd.arg("--nopreview")
-        .arg("--width")
-        .arg(opts.width.to_string())
-        .arg("--height")
-        .arg(opts.height.to_string())
-        .arg("--quality")
-        .arg(opts.quality.to_string());
-
-    if opts.delay_ms == 0 {
-        cmd.arg("--immediate");
-    } else {
-        cmd.arg("--timeout").arg(opts.delay_ms.to_string());
-    }
-
-    // Write JPEG directly to stdout (avoids SD card writes).
-    cmd.arg("-o")
-        .arg("-")
+    cmd.args(build_rpicam_still_args(opts, rotation))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -304,6 +352,7 @@ async fn capture_raw_jpeg(
 #[cfg(not(target_os = "linux"))]
 async fn capture_raw_jpeg(
     _opts: ResolvedSnapOptions,
+    _rotation: u16,
     _capture_timeout: Duration,
     _bin_override: Option<&str>,
 ) -> Result<Vec<u8>, CameraError> {
@@ -347,7 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn capture_camera_snap_returns_valid_base64_jpeg_payload() {
-        let payload = capture_camera_snap(None, Duration::from_secs(5), Some("mock"))
+        let payload = capture_camera_snap(None, Duration::from_secs(5), Some("mock"), None)
             .await
             .expect("mock capture");
         assert_eq!(payload.format, "jpg");
@@ -356,5 +405,25 @@ mod tests {
         let decoded = STANDARD.decode(&payload.base64).expect("valid base64");
         assert_eq!(&decoded[..2], &[0xFF, 0xD8]);
         assert_eq!(&decoded[decoded.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[test]
+    fn resolves_camera_rotation_and_builds_rpicam_still_args() {
+        assert_eq!(resolve_camera_rotation(None, None), Ok(180));
+        assert_eq!(resolve_camera_rotation(Some(0), None), Ok(0));
+        assert_eq!(resolve_camera_rotation(Some(180), None), Ok(180));
+        assert_eq!(resolve_camera_rotation(Some(180), Some("0")), Ok(0));
+        assert_eq!(resolve_camera_rotation(Some(0), Some("180")), Ok(180));
+        assert!(resolve_camera_rotation(Some(90), None).is_err());
+        assert!(resolve_camera_rotation(None, Some("270")).is_err());
+
+        let opts = CameraSnapParams::parse_and_resolve(None).expect("default opts");
+        let args_180 = build_rpicam_still_args(opts, 180);
+        assert!(args_180.windows(2).any(|w| w == ["--rotation", "180"]));
+        assert!(args_180.contains(&"--immediate".to_string()));
+        assert!(args_180.windows(2).any(|w| w == ["-o", "-"]));
+
+        let args_0 = build_rpicam_still_args(opts, 0);
+        assert!(args_0.windows(2).any(|w| w == ["--rotation", "0"]));
     }
 }

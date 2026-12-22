@@ -278,7 +278,8 @@ Verified against upstream `src/cli/nodes-camera.ts` (`parseCameraSnapPayload`), 
   }
   ```
 - **On-device capture & size guard:**
-  - Invokes `/usr/bin/rpicam-still --immediate --nopreview --width <W> --height <H> --quality <Q> -o -` (stdout capture, zero SD card writes; overridable via `CLAWZERO_CAMERA_BIN` for testing).
+  - **Verified IMX219 physical mount orientation:** The IMX219 sensor on the Cardputer Zero is mounted **180° rotated** relative to the upright device. `rpicam-still` therefore passes `--rotation 180` by default (configurable via `hardware.camera_rotation` in `config.json` — valid values `0` or `180`, default `180` — and overridable via `CLAWZERO_CAMERA_ROTATION` for testing).
+  - Invokes `/usr/bin/rpicam-still --immediate --nopreview --rotation <0|180> --width <W> --height <H> --quality <Q> -o -` (stdout capture, zero SD card writes; overridable via `CLAWZERO_CAMERA_BIN` for testing).
   - Pre-flight verified as `clawzero:video`: `/dev/video*`, `/dev/media*`, and `/dev/dma_heap/*` are `root:video` (`0660`); 640×480 @ q75 produces ~48 KB JPEG (~64 KB base64), well under the 180 KiB / 200 KiB payload cap.
 
 ### 4.9 LAN mDNS/DNS-SD Discovery & CVE-2026-26327 Hardening

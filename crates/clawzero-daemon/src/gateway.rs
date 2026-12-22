@@ -950,6 +950,7 @@ async fn dispatch_node_invoke(
                     req.params_json.as_deref(),
                     capture_timeout,
                     hardware.camera_bin.as_deref(),
+                    hardware.camera_rotation,
                 )
                 .await
                 {

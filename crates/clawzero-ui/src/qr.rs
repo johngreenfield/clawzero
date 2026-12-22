@@ -62,7 +62,7 @@ pub fn decode_qr_from_luma(
 }
 
 /// Render a monochrome Y-plane viewfinder directly onto the 320x170 RGB565 `Canvas`
-/// with a centered aiming reticle and bottom status bar.
+/// using zero-allocation direct RGB565 blitting, with a centered aiming reticle and bottom status bar.
 #[cfg(any(all(feature = "device", target_os = "linux"), test))]
 pub fn render_viewfinder(
     y_plane: &[u8],
@@ -72,30 +72,9 @@ pub fn render_viewfinder(
     status_msg: Option<&str>,
 ) {
     let footer_h = 14usize;
-    let view_w = DISPLAY_WIDTH as usize;
     let view_h = (DISPLAY_HEIGHT as usize).saturating_sub(footer_h);
 
-    if y_plane.len() >= src_w * src_h && src_w > 0 && src_h > 0 {
-        let mut pixels = Vec::with_capacity(view_w * view_h);
-        for dy in 0..view_h {
-            let sy = (dy * src_h) / view_h;
-            let row_off = sy * src_w;
-            for dx in 0..view_w {
-                let sx = (dx * src_w) / view_w;
-                let luma = y_plane[row_off + sx];
-                let r5 = luma >> 3;
-                let g6 = luma >> 2;
-                let b5 = luma >> 3;
-                pixels.push(Pixel(
-                    Point::new(dx as i32, dy as i32),
-                    Rgb565::new(r5, g6, b5),
-                ));
-            }
-        }
-        let _ = canvas.draw_iter(pixels);
-    } else {
-        canvas.clear_rgb565(Rgb565::BLACK);
-    }
+    canvas.blit_luma_y_plane(y_plane, src_w, src_h, view_h);
 
     // Centered cyan aiming reticle (corner brackets)
     let reticle_col = Rgb565::new(4, 58, 30);

@@ -31,6 +31,27 @@ impl Canvas {
         self.pixels.fill(raw);
     }
 
+    /// Blit a grayscale Y-plane directly into the top `dst_h` rows of the RGB565 pixel slice
+    /// with zero heap allocations.
+    #[cfg(any(all(feature = "device", target_os = "linux"), test))]
+    pub fn blit_luma_y_plane(&mut self, y_plane: &[u8], src_w: usize, src_h: usize, dst_h: usize) {
+        let dst_w = self.width as usize;
+        let clamped_h = dst_h.min(self.height as usize);
+        if src_w == 0 || src_h == 0 || clamped_h == 0 || y_plane.len() < src_w * src_h {
+            self.clear_rgb565(Rgb565::BLACK);
+            return;
+        }
+        for dy in 0..clamped_h {
+            let sy = (dy * src_h) / clamped_h;
+            let src_row = &y_plane[sy * src_w..(sy + 1) * src_w];
+            let dst_row = &mut self.pixels[dy * dst_w..(dy + 1) * dst_w];
+            for (dx, out) in dst_row.iter_mut().enumerate() {
+                let sx = (dx * src_w) / dst_w;
+                *out = luma_to_rgb565(src_row[sx]);
+            }
+        }
+    }
+
     #[cfg(test)]
     pub fn non_zero_pixels(&self) -> usize {
         self.pixels.iter().filter(|&&px| px != 0).count()
@@ -148,6 +169,14 @@ impl DrawTarget for Canvas {
     }
 }
 
+/// Fast integer grayscale (8-bit luma) to 16-bit RGB565 conversion.
+#[inline]
+#[cfg(any(all(feature = "device", target_os = "linux"), test))]
+pub fn luma_to_rgb565(luma: u8) -> u16 {
+    let v = u16::from(luma);
+    ((v & 0xF8) << 8) | ((v & 0xFC) << 3) | (v >> 3)
+}
+
 /// Expand a 16-bit RGB565 pixel into 8-bit `(r, g, b)` channels.
 #[inline]
 pub fn rgb565_to_rgb888(raw: u16) -> (u8, u8, u8) {
@@ -218,5 +247,27 @@ mod tests {
         assert_eq!(scaled[1], 0x00FF_FFFF);
         assert_eq!(scaled[2], 0);
         assert_eq!(scaled[4], 0x00FF_FFFF);
+    }
+
+    #[test]
+    fn blits_luma_y_plane_directly_to_rgb565_slice() {
+        assert_eq!(luma_to_rgb565(0), 0x0000);
+        assert_eq!(luma_to_rgb565(255), 0xFFFF);
+
+        let mut canvas = Canvas::with_size(4, 2);
+        // 8x4 luma image: left half black (0), right half white (255)
+        let mut y_plane = vec![0u8; 8 * 4];
+        for row in 0..4 {
+            for col in 4..8 {
+                y_plane[row * 8 + col] = 255;
+            }
+        }
+        canvas.blit_luma_y_plane(&y_plane, 8, 4, 2);
+        assert_eq!(canvas.pixels[0], 0x0000);
+        assert_eq!(canvas.pixels[1], 0x0000);
+        assert_eq!(canvas.pixels[2], 0xFFFF);
+        assert_eq!(canvas.pixels[3], 0xFFFF);
+        assert_eq!(canvas.pixels[6], 0xFFFF);
+        assert_eq!(canvas.pixels[7], 0xFFFF);
     }
 }

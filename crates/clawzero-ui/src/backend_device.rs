@@ -1,7 +1,13 @@
 #[cfg(all(feature = "device", target_os = "linux"))]
+use std::io::Read;
+#[cfg(all(feature = "device", target_os = "linux"))]
 use std::path::PathBuf;
 #[cfg(all(feature = "device", target_os = "linux"))]
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
+#[cfg(all(feature = "device", target_os = "linux"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(all(feature = "device", target_os = "linux"))]
+use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use std::time::Duration;
 
@@ -15,10 +21,6 @@ use clawzero_common::transport::PairingSetupPayload;
 use evdev::{Device, EventType, Key};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use framebuffer::Framebuffer;
-#[cfg(all(feature = "device", target_os = "linux"))]
-use tokio::io::AsyncReadExt;
-#[cfg(all(feature = "device", target_os = "linux"))]
-use tokio::process::Command;
 #[cfg(all(feature = "device", target_os = "linux"))]
 use tokio::signal::unix::{signal, Signal, SignalKind};
 #[cfg(all(feature = "device", target_os = "linux"))]
@@ -118,6 +120,18 @@ enum QrScanOutcome {
 }
 
 #[cfg(all(feature = "device", target_os = "linux"))]
+enum QrWorkerMsg {
+    Decoded(String, PairingSetupPayload),
+    Invalid(String),
+}
+
+#[cfg(all(feature = "device", target_os = "linux"))]
+struct LatestLumaSlot {
+    seq: u64,
+    y_plane: Vec<u8>,
+}
+
+#[cfg(all(feature = "device", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 async fn run_qr_scanner_viewfinder(
     fb: &mut Framebuffer,
@@ -135,7 +149,7 @@ async fn run_qr_scanner_viewfinder(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_QR_VID_BIN.to_string());
 
-    let mut child = match Command::new(&bin)
+    let mut child = match StdCommand::new(&bin)
         .args([
             "--nopreview",
             "--codec",
@@ -145,7 +159,7 @@ async fn run_qr_scanner_viewfinder(
             "--height",
             "360",
             "--framerate",
-            "5",
+            "12",
             "-t",
             "0",
             "-o",
@@ -154,7 +168,6 @@ async fn run_qr_scanner_viewfinder(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
     {
         Ok(c) => c,
@@ -162,12 +175,84 @@ async fn run_qr_scanner_viewfinder(
     };
 
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        let _ = child.kill();
+        let _ = child.wait();
         return QrScanOutcome::Error("rpicam-vid missing stdout".to_string());
     };
 
-    let mut frame_buf = vec![0u8; QR_YUV420_FRAME_BYTES];
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let latest_slot = Arc::new(StdMutex::new(LatestLumaSlot {
+        seq: 0,
+        y_plane: vec![0u8; QR_Y_PLANE_BYTES],
+    }));
+
+    // Stage 1: Dedicated reader thread drains rpicam-vid stdout continuously into a single
+    // latest-frame slot (overwriting unread frames so pipe latency stays < 1 frame).
+    let (eof_tx, mut eof_rx) = mpsc::channel::<String>(1);
+    let reader_stop = Arc::clone(&stop_flag);
+    let reader_slot = Arc::clone(&latest_slot);
+    std::thread::spawn(move || {
+        let mut frame_buf = vec![0u8; QR_YUV420_FRAME_BYTES];
+        while !reader_stop.load(Ordering::Relaxed) {
+            match stdout.read_exact(&mut frame_buf) {
+                Ok(()) => {
+                    if let Ok(mut guard) = reader_slot.lock() {
+                        guard
+                            .y_plane
+                            .copy_from_slice(&frame_buf[..QR_Y_PLANE_BYTES]);
+                        guard.seq = guard.seq.wrapping_add(1);
+                    }
+                }
+                Err(err) => {
+                    let _ = eof_tx.blocking_send(format!("camera stream ended: {err}"));
+                    break;
+                }
+            }
+        }
+    });
+
+    // Stage 2: Dedicated background rqrr worker thread (~4 Hz) reading from latest-frame slot
+    // so QR decoding never blocks viewfinder redraws or ESC exit.
+    let (qr_tx, mut qr_rx) = mpsc::channel::<QrWorkerMsg>(4);
+    let worker_stop = Arc::clone(&stop_flag);
+    let worker_slot = Arc::clone(&latest_slot);
+    std::thread::spawn(move || {
+        let mut last_seq = 0u64;
+        let mut local_luma = vec![0u8; QR_Y_PLANE_BYTES];
+        while !worker_stop.load(Ordering::Relaxed) {
+            let has_new = if let Ok(guard) = worker_slot.lock() {
+                if guard.seq != last_seq {
+                    local_luma.copy_from_slice(&guard.y_plane);
+                    last_seq = guard.seq;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if has_new {
+                match decode_qr_from_luma(&local_luma, QR_FRAME_WIDTH, QR_FRAME_HEIGHT) {
+                    Some(Ok((code, payload))) => {
+                        let _ = qr_tx.blocking_send(QrWorkerMsg::Decoded(code, payload));
+                        break;
+                    }
+                    Some(Err(err)) => {
+                        let _ = qr_tx.try_send(QrWorkerMsg::Invalid(err));
+                    }
+                    None => {}
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+
+    // Stage 3: Main async viewfinder loop blits latest Y-plane at ~15 Hz without blocking input.
+    let mut render_ticker = tokio::time::interval(Duration::from_millis(66));
+    let mut rendered_seq = 0u64;
+    let mut render_luma = vec![0u8; QR_Y_PLANE_BYTES];
     let mut last_status: Option<String> = None;
 
     let outcome = loop {
@@ -181,41 +266,51 @@ async fn run_qr_scanner_viewfinder(
                     _ => {}
                 }
             }
-            read_res = stdout.read_exact(&mut frame_buf) => {
-                match read_res {
-                    Ok(_) => {
-                        let y_plane = &frame_buf[..QR_Y_PLANE_BYTES];
-                        render_viewfinder(
-                            y_plane,
-                            QR_FRAME_WIDTH,
-                            QR_FRAME_HEIGHT,
-                            canvas,
-                            last_status.as_deref(),
-                        );
-                        canvas.write_to_fb_slice(fb_frame, fb_w, fb_h, bpp, stride);
-                        fb.write_frame(fb_frame);
+            Some(msg) = qr_rx.recv() => {
+                match msg {
+                    QrWorkerMsg::Decoded(code, payload) => {
+                        break QrScanOutcome::Decoded(code, payload);
+                    }
+                    QrWorkerMsg::Invalid(err) => {
+                        last_status = Some(format!("Invalid QR: {err}"));
+                    }
+                }
+            }
+            Some(eof_err) = eof_rx.recv() => {
+                break QrScanOutcome::Error(eof_err);
+            }
+            _ = render_ticker.tick() => {
+                let updated = if let Ok(guard) = latest_slot.lock() {
+                    if guard.seq != rendered_seq {
+                        render_luma.copy_from_slice(&guard.y_plane);
+                        rendered_seq = guard.seq;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
 
-                        match decode_qr_from_luma(y_plane, QR_FRAME_WIDTH, QR_FRAME_HEIGHT) {
-                            Some(Ok((code, payload))) => {
-                                break QrScanOutcome::Decoded(code, payload);
-                            }
-                            Some(Err(err)) => {
-                                last_status = Some(format!("Invalid QR: {err}"));
-                            }
-                            None => {}
-                        }
-                    }
-                    Err(err) => {
-                        break QrScanOutcome::Error(format!("camera stream ended: {err}"));
-                    }
+                if updated {
+                    render_viewfinder(
+                        &render_luma,
+                        QR_FRAME_WIDTH,
+                        QR_FRAME_HEIGHT,
+                        canvas,
+                        last_status.as_deref(),
+                    );
+                    canvas.write_to_fb_slice(fb_frame, fb_w, fb_h, bpp, stride);
+                    fb.write_frame(fb_frame);
                 }
             }
         }
     };
 
-    // Always terminate and reap rpicam-vid immediately so IMX219 is never left locked.
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    // Always signal worker threads and immediately kill & reap rpicam-vid so IMX219 is never locked.
+    stop_flag.store(true, Ordering::Relaxed);
+    let _ = child.kill();
+    let _ = child.wait();
     outcome
 }
 
