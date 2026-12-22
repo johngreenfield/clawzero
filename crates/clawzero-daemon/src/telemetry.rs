@@ -282,14 +282,16 @@ mod platform {
     pub fn collect_device_info() -> DeviceInfoPayload {
         let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .or_else(|_| std::fs::read_to_string("/etc/hostname"))
+            .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|_| "CardputerZero".to_string());
+            .unwrap_or_else(|| "CardputerZero".to_string());
 
         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|_| "unknown".to_string());
+            .unwrap_or_else(|| "unknown".to_string());
 
         let os_pretty = read_os_pretty_name().unwrap_or_else(|| format!("Linux {kernel}"));
         let locale = std::env::var("LANG")
