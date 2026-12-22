@@ -3,15 +3,18 @@ use std::sync::Arc;
 use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::identity::CredentialStore;
 use clawzero_common::ipc::IpcEndpoint;
+use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
 use clawzero_daemon::{wait_for_shutdown_signal, DaemonState, IpcServer};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let config_path = ClawZeroConfig::default_path();
     let credentials_path = CredentialStore::default_path();
+    let (gateway_tx, gateway_rx) = mpsc::channel(16);
+
     let state = match DaemonState::load(config_path.clone(), credentials_path.clone()) {
-        Ok(state) => Arc::new(Mutex::new(state)),
+        Ok(state) => Arc::new(Mutex::new(state.with_gateway_tx(gateway_tx))),
         Err(err) => {
             eprintln!(
                 "clawzero-daemon: failed to initialize state (config={}, credentials={}): {err}",
@@ -47,10 +50,23 @@ async fn main() {
         let _ = shutdown_tx.send(true);
     });
 
+    let gw_state = Arc::clone(&state);
+    let gw_shutdown = shutdown_rx.clone();
+    let gateway_task = tokio::spawn(async move {
+        run_gateway_loop(
+            gw_state,
+            gateway_rx,
+            gw_shutdown,
+            GatewayLoopConfig::default(),
+        )
+        .await;
+    });
+
     if let Err(err) = server.serve(shutdown_rx).await {
         eprintln!("clawzero-daemon: server error: {err}");
         std::process::exit(1);
     }
 
+    let _ = gateway_task.await;
     println!("clawzero-daemon: shut down cleanly");
 }

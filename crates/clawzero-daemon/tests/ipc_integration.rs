@@ -92,20 +92,24 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert!(updated.capabilities.camera_enabled);
     assert!(!updated.capabilities.telemetry_enabled);
 
-    // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect stub works
+    // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect works
     let rejected = client
-        .start_pairing(Some("ws://gateway.example.ts.net:18789".to_string()))
+        .start_pairing(
+            None,
+            Some("ws://gateway.example.ts.net:18789".to_string()),
+            None,
+        )
         .await
         .expect("start_pairing returns structured error");
     assert!(matches!(rejected, IpcResponse::Error { .. }));
 
     let pair_resp = client
-        .start_pairing(Some("wss://gateway.example.ts.net".to_string()))
+        .start_pairing(None, Some("wss://gateway.example.ts.net".to_string()), None)
         .await
-        .expect("start_pairing stub");
+        .expect("start_pairing");
     assert!(matches!(pair_resp, IpcResponse::Ok { .. }));
 
-    let disc_resp = client.disconnect().await.expect("disconnect stub");
+    let disc_resp = client.disconnect(false).await.expect("disconnect");
     assert!(matches!(disc_resp, IpcResponse::Ok { .. }));
 
     // 5. Shut down first daemon cleanly

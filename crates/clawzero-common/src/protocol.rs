@@ -1,0 +1,372 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::CapabilityConfig;
+use crate::identity::SignedDeviceChallenge;
+
+/// Canonical OpenClaw Gateway client ID for a standalone node daemon
+/// (`GATEWAY_CLIENT_IDS.NODE_HOST` in `packages/gateway-protocol/src/client-info.ts`).
+pub const GATEWAY_CLIENT_ID_NODE_HOST: &str = "node-host";
+
+/// Canonical OpenClaw Gateway client mode for a node (`GATEWAY_CLIENT_MODES.NODE`).
+pub const GATEWAY_CLIENT_MODE_NODE: &str = "node";
+
+/// Canonical OpenClaw node role.
+pub const GATEWAY_ROLE_NODE: &str = "node";
+
+/// Safe maximum payload size for `node.invoke.result` (below OpenClaw's 200 KiB limit).
+pub const MAX_NODE_INVOKE_RESULT_BYTES: usize = 180 * 1024;
+
+/// Top-level OpenClaw Gateway WS v4 frame union (`GatewayFrameSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum GatewayFrame {
+    Req(RequestFrame),
+    Res(ResponseFrame),
+    Event(EventFrame),
+}
+
+/// Request frame (`type: "req"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestFrame {
+    pub id: String,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+/// Response frame (`type: "res"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResponseFrame {
+    pub id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorShape>,
+}
+
+/// Event frame (`type: "event"`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventFrame {
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
+/// Gateway error payload (`ErrorShapeSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorShape {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
+}
+
+/// Pre-connect `connect.challenge` event payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectChallengePayload {
+    pub nonce: String,
+    pub ts: u64,
+}
+
+/// `connect.params.client` metadata block (`ConnectParamsSchema.client`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectClientInfo {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub version: String,
+    pub platform: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_family: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_identifier: Option<String>,
+    pub mode: String,
+}
+
+/// `connect.params.auth` credentials block (`ConnectParamsSchema.auth`).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectAuth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bootstrap_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
+}
+
+impl ConnectAuth {
+    pub fn is_empty(&self) -> bool {
+        self.token.is_none() && self.bootstrap_token.is_none() && self.device_token.is_none()
+    }
+}
+
+impl fmt::Debug for ConnectAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectAuth")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "device_token",
+                &self.device_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// `method: "connect"` params (`ConnectParamsSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectParams {
+    pub min_protocol: u32,
+    pub max_protocol: u32,
+    pub client: ConnectClientInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub permissions: BTreeMap<String, bool>,
+    pub role: String,
+    pub scopes: Vec<String>,
+    pub device: SignedDeviceChallenge,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth: Option<ConnectAuth>,
+}
+
+/// `hello-ok` auth section (`HelloOkSchema.auth`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloOkAuth {
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub device_token: Option<String>,
+    pub role: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub issued_at_ms: Option<u64>,
+}
+
+impl fmt::Debug for HelloOkAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HelloOkAuth")
+            .field("method", &self.method)
+            .field(
+                "device_token",
+                &self.device_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("role", &self.role)
+            .field("scopes", &self.scopes)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .finish()
+    }
+}
+
+/// `hello-ok` policy section (`HelloOkSchema.policy`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloOkPolicy {
+    #[serde(default)]
+    pub max_payload: Option<u64>,
+    #[serde(default)]
+    pub max_buffered_bytes: Option<u64>,
+    #[serde(default)]
+    pub tick_interval_ms: Option<u64>,
+}
+
+/// `hello-ok` response payload (`HelloOkSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HelloOkPayload {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub protocol: u32,
+    #[serde(default)]
+    pub auth: Option<HelloOkAuth>,
+    #[serde(default)]
+    pub policy: Option<HelloOkPolicy>,
+}
+
+/// Incoming `node.invoke.request` event payload (`NodeInvokeRequestEventSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeInvokeRequest {
+    pub id: String,
+    pub node_id: String,
+    pub command: String,
+    #[serde(rename = "paramsJSON", skip_serializing_if = "Option::is_none")]
+    pub params_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+/// Error body inside `node.invoke.result` (`NodeInvokeResultParamsSchema.error`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeInvokeError {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Outgoing `method: "node.invoke.result"` params (`NodeInvokeResultParamsSchema`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeInvokeResultParams {
+    pub id: String,
+    pub node_id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(rename = "payloadJSON", skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<NodeInvokeError>,
+}
+
+/// Build dynamic `caps`, `commands`, and `permissions` for `connect` from user capability toggles.
+///
+/// Only enabled capabilities and their commands are advertised.
+pub fn build_node_capabilities(
+    cfg: &CapabilityConfig,
+) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
+    let mut caps = Vec::new();
+    let mut commands = Vec::new();
+    let mut permissions = BTreeMap::new();
+
+    if cfg.telemetry_enabled {
+        caps.push("device".to_string());
+        commands.push("device.info".to_string());
+        commands.push("device.status".to_string());
+    }
+
+    if cfg.camera_enabled {
+        caps.push("camera".to_string());
+        commands.push("camera.snap".to_string());
+        permissions.insert("camera.snap".to_string(), true);
+    } else {
+        permissions.insert("camera.snap".to_string(), false);
+    }
+
+    (caps, commands, permissions)
+}
+
+/// Detect whether a Gateway `connect` error indicates pairing approval is pending.
+///
+/// Returns `Some(optional_request_id)` if pairing is required, `None` otherwise.
+pub fn detect_pairing_required(err: &ErrorShape) -> Option<Option<String>> {
+    let details_code = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("code"))
+        .and_then(Value::as_str);
+
+    let request_id = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("requestId"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+
+    if matches!(details_code, Some("PAIRING_REQUIRED" | "NOT_PAIRED")) {
+        return Some(request_id);
+    }
+
+    if matches!(err.code.as_str(), "NOT_PAIRED" | "PAIRING_REQUIRED") {
+        return Some(request_id);
+    }
+
+    let msg_lower = err.message.to_ascii_lowercase();
+    if msg_lower.contains("pairing required")
+        || msg_lower.contains("not paired")
+        || msg_lower.contains("pending approval")
+    {
+        return Some(request_id);
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_capabilities_omit_disabled_commands() {
+        let disabled = CapabilityConfig {
+            telemetry_enabled: true,
+            camera_enabled: false,
+        };
+        let (caps, cmds, perms) = build_node_capabilities(&disabled);
+        assert_eq!(caps, vec!["device"]);
+        assert_eq!(cmds, vec!["device.info", "device.status"]);
+        assert_eq!(perms.get("camera.snap"), Some(&false));
+
+        let enabled = CapabilityConfig {
+            telemetry_enabled: true,
+            camera_enabled: true,
+        };
+        let (caps, cmds, perms) = build_node_capabilities(&enabled);
+        assert_eq!(caps, vec!["device", "camera"]);
+        assert_eq!(cmds, vec!["device.info", "device.status", "camera.snap"]);
+        assert_eq!(perms.get("camera.snap"), Some(&true));
+    }
+
+    #[test]
+    fn detects_pairing_required_errors() {
+        let v4_err = ErrorShape {
+            code: "UNAUTHORIZED".to_string(),
+            message: "device pairing required".to_string(),
+            details: Some(serde_json::json!({
+                "code": "PAIRING_REQUIRED",
+                "reason": "not-paired",
+                "requestId": "req-42"
+            })),
+            retryable: Some(true),
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            detect_pairing_required(&v4_err),
+            Some(Some("req-42".to_string()))
+        );
+
+        let legacy_err = ErrorShape {
+            code: "NOT_PAIRED".to_string(),
+            message: "not paired".to_string(),
+            details: None,
+            retryable: None,
+            retry_after_ms: None,
+        };
+        assert_eq!(detect_pairing_required(&legacy_err), Some(None));
+
+        let other_err = ErrorShape {
+            code: "INVALID_REQUEST".to_string(),
+            message: "bad schema".to_string(),
+            details: None,
+            retryable: None,
+            retry_after_ms: None,
+        };
+        assert_eq!(detect_pairing_required(&other_err), None);
+    }
+}

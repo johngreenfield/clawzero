@@ -123,18 +123,24 @@ impl IpcClient {
         }
     }
 
-    /// Request Gateway pairing (stubbed until CZ-4).
+    /// Request Gateway pairing via either an `openclaw qr` setup code or manual URL + optional token.
     pub async fn start_pairing(
         &self,
+        setup_code: Option<String>,
         gateway_url: Option<String>,
+        token: Option<String>,
     ) -> Result<IpcResponse, ClawZeroError> {
-        self.request(&IpcRequest::StartPairing { gateway_url })
-            .await
+        self.request(&IpcRequest::StartPairing {
+            setup_code,
+            gateway_url,
+            token,
+        })
+        .await
     }
 
-    /// Request Gateway disconnection (stubbed until CZ-4).
-    pub async fn disconnect(&self) -> Result<IpcResponse, ClawZeroError> {
-        self.request(&IpcRequest::Disconnect).await
+    /// Request Gateway disconnection (optionally forgetting saved URL and deviceToken).
+    pub async fn disconnect(&self, forget: bool) -> Result<IpcResponse, ClawZeroError> {
+        self.request(&IpcRequest::Disconnect { forget }).await
     }
 }
 

@@ -1,18 +1,22 @@
+pub mod gateway;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::error::ClawZeroError;
-use clawzero_common::identity::CredentialStore;
+use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
     Capability, ConnectionState, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
     MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
-use clawzero_common::transport::validate_gateway_url;
+use clawzero_common::transport::{decode_pairing_setup_code, validate_gateway_url};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
+
+use crate::gateway::GatewayCommand;
 
 /// Shared runtime state owned by `clawzero-daemon`.
 #[derive(Debug)]
@@ -23,6 +27,9 @@ pub struct DaemonState {
     credentials_path: PathBuf,
     started_at: Instant,
     connection_state: ConnectionState,
+    status_message: Option<String>,
+    last_command: Option<String>,
+    gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
 }
 
 impl DaemonState {
@@ -37,7 +44,16 @@ impl DaemonState {
             credentials_path,
             started_at: Instant::now(),
             connection_state: ConnectionState::Disconnected,
+            status_message: None,
+            last_command: None,
+            gateway_tx: None,
         })
+    }
+
+    /// Attach a channel for sending live control commands to the Gateway WS loop.
+    pub fn with_gateway_tx(mut self, tx: mpsc::Sender<GatewayCommand>) -> Self {
+        self.gateway_tx = Some(tx);
+        self
     }
 
     /// Build a [`NodeStatus`] snapshot from the current daemon state.
@@ -47,15 +63,13 @@ impl DaemonState {
             device_id: Some(self.credentials.device_id.clone()),
             uptime_secs: self.started_at.elapsed().as_secs(),
             connection_state: self.connection_state,
-            gateway_url: self
-                .credentials
-                .gateway_url
-                .clone()
-                .or_else(|| self.config.gateway_url.clone()),
+            status_message: self.status_message.clone(),
+            gateway_url: self.saved_gateway_url(),
             capabilities: self.config.capabilities.clone(),
             battery_percent: read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
+            last_command: self.last_command.clone(),
         }
     }
 
@@ -69,9 +83,40 @@ impl DaemonState {
         &self.credentials
     }
 
-    /// Return the path to the persisted credential store.
-    pub fn credentials_path(&self) -> &PathBuf {
-        &self.credentials_path
+    /// Return the saved Gateway URL, preferring the credential store over config.
+    pub fn saved_gateway_url(&self) -> Option<String> {
+        self.credentials
+            .gateway_url
+            .clone()
+            .or_else(|| self.config.gateway_url.clone())
+    }
+
+    /// Return the current Gateway connection state.
+    pub fn connection_state(&self) -> ConnectionState {
+        self.connection_state
+    }
+
+    /// Update the Gateway connection state and human-readable status message.
+    pub fn set_connection(&mut self, state: ConnectionState, message: Option<String>) {
+        self.connection_state = state;
+        self.status_message = message;
+    }
+
+    /// Record the most recent `node.invoke.request` command name.
+    pub fn record_last_command(&mut self, command: String) {
+        self.last_command = Some(command);
+    }
+
+    /// Atomically persist a post-approval Gateway `deviceToken` grant (`0600`).
+    pub fn persist_device_grant(&mut self, grant: DeviceGrant) -> Result<(), ClawZeroError> {
+        self.credentials.grant = Some(grant);
+        self.credentials.save_atomic(&self.credentials_path)
+    }
+
+    fn send_gateway_cmd(&self, cmd: GatewayCommand) {
+        if let Some(ref tx) = self.gateway_tx {
+            let _ = tx.try_send(cmd);
+        }
     }
 }
 
@@ -94,29 +139,109 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 Capability::Camera => guard.config.capabilities.camera_enabled = enabled,
             }
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
-                // Roll back in-memory mutation if persistence failed.
                 guard.config.capabilities = prev;
                 return IpcResponse::Error {
                     code: "config_save_failed".to_string(),
                     message: err.to_string(),
                 };
             }
+            if guard.config.capabilities != prev {
+                guard.send_gateway_cmd(GatewayCommand::Reconnect);
+            }
             IpcResponse::Status(guard.status_snapshot())
         }
-        IpcRequest::StartPairing { gateway_url } => {
-            let mut guard = state.lock().await;
-            if let Some(url) = gateway_url {
-                let normalized = match validate_gateway_url(&url) {
-                    Ok(valid) => valid,
-                    Err(err) => {
-                        return IpcResponse::Error {
-                            code: "invalid_gateway_url".to_string(),
-                            message: err.to_string(),
-                        };
+        IpcRequest::StartPairing {
+            setup_code,
+            gateway_url,
+            token,
+        } => {
+            let (resolved_url, bootstrap_token, shared_token, tls_fingerprint) =
+                if let Some(code) = setup_code {
+                    match decode_pairing_setup_code(&code, None, false) {
+                        Ok(payload) => (
+                            payload.url,
+                            Some(payload.bootstrap_token),
+                            None,
+                            payload.tls_fingerprint,
+                        ),
+                        Err(err) => {
+                            return IpcResponse::Error {
+                                code: "invalid_setup_code".to_string(),
+                                message: err.to_string(),
+                            };
+                        }
                     }
+                } else if let Some(url) = gateway_url {
+                    match validate_gateway_url(&url) {
+                        Ok(valid) => {
+                            let clean_tok = token
+                                .map(|t| t.trim().to_string())
+                                .filter(|t| !t.is_empty());
+                            (valid, None, clean_tok, None)
+                        }
+                        Err(err) => {
+                            return IpcResponse::Error {
+                                code: "invalid_gateway_url".to_string(),
+                                message: err.to_string(),
+                            };
+                        }
+                    }
+                } else {
+                    return IpcResponse::Error {
+                        code: "missing_pairing_target".to_string(),
+                        message: "provide either setup_code or gateway_url".to_string(),
+                    };
                 };
-                guard.config.gateway_url = Some(normalized.clone());
-                guard.credentials.gateway_url = Some(normalized);
+
+            let mut guard = state.lock().await;
+            let url_changed = guard.credentials.gateway_url.as_deref() != Some(&resolved_url);
+            if url_changed || bootstrap_token.is_some() {
+                // Clear any previous gateway's deviceToken when switching targets or re-bootstrapping.
+                guard.credentials.grant = None;
+            }
+            guard.config.gateway_url = Some(resolved_url.clone());
+            guard.credentials.gateway_url = Some(resolved_url.clone());
+            guard.credentials.tls_fingerprint = tls_fingerprint.clone();
+
+            if let Err(err) = guard.config.save_atomic(&guard.config_path) {
+                return IpcResponse::Error {
+                    code: "config_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+            if let Err(err) = guard.credentials.save_atomic(&guard.credentials_path) {
+                return IpcResponse::Error {
+                    code: "credentials_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+
+            guard.send_gateway_cmd(GatewayCommand::StartPairing {
+                gateway_url: resolved_url.clone(),
+                bootstrap_token,
+                shared_token,
+                tls_fingerprint,
+            });
+
+            IpcResponse::Ok {
+                message: Some(format!("pairing initiated for {resolved_url}")),
+            }
+        }
+        IpcRequest::Disconnect { forget } => {
+            let mut guard = state.lock().await;
+            guard.set_connection(
+                ConnectionState::Disconnected,
+                Some(if forget {
+                    "disconnected and forgot pairing".to_string()
+                } else {
+                    "disconnected".to_string()
+                }),
+            );
+            if forget {
+                guard.config.gateway_url = None;
+                guard.credentials.gateway_url = None;
+                guard.credentials.tls_fingerprint = None;
+                guard.credentials.grant = None;
                 if let Err(err) = guard.config.save_atomic(&guard.config_path) {
                     return IpcResponse::Error {
                         code: "config_save_failed".to_string(),
@@ -130,15 +255,13 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                     };
                 }
             }
+            guard.send_gateway_cmd(GatewayCommand::Disconnect { forget });
             IpcResponse::Ok {
-                message: Some("pairing stubbed until CZ-4".to_string()),
-            }
-        }
-        IpcRequest::Disconnect => {
-            let mut guard = state.lock().await;
-            guard.connection_state = ConnectionState::Disconnected;
-            IpcResponse::Ok {
-                message: Some("disconnected".to_string()),
+                message: Some(if forget {
+                    "disconnected and cleared saved credentials".to_string()
+                } else {
+                    "disconnected".to_string()
+                }),
             }
         }
     }

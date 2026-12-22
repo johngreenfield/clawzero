@@ -1,3 +1,4 @@
+use clawzero_common::ipc::IpcResponse;
 use clawzero_common::ipc_client::IpcClient;
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
@@ -87,6 +88,11 @@ fn backend_name() -> &'static str {
     "simulator"
 }
 
+fn looks_like_ws_url(input: &str) -> bool {
+    let lower = input.trim().to_ascii_lowercase();
+    lower.starts_with("ws://") || lower.starts_with("wss://")
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -114,6 +120,65 @@ async fn main() {
                     std::process::exit(1);
                 }
             },
+            "--pair" => {
+                let Some(target) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --pair <setup-code-or-url> [--token <token>]");
+                    std::process::exit(2);
+                };
+                let token = args
+                    .windows(2)
+                    .find(|w| w[0] == "--token")
+                    .map(|w| w[1].clone());
+
+                let (setup_code, gateway_url) = if looks_like_ws_url(target) {
+                    (None, Some(target.clone()))
+                } else {
+                    (Some(target.clone()), None)
+                };
+
+                match client.start_pairing(setup_code, gateway_url, token).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        println!(
+                            "{}",
+                            message.unwrap_or_else(|| "pairing started".to_string())
+                        );
+                        return;
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        eprintln!("Pairing error ({code}): {message}");
+                        std::process::exit(1);
+                    }
+                    Ok(other) => {
+                        eprintln!("Unexpected response: {other:?}");
+                        std::process::exit(1);
+                    }
+                    Err(err) => {
+                        eprintln!("IPC pairing request failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--disconnect" => {
+                let forget = args.iter().any(|a| a == "--forget");
+                match client.disconnect(forget).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        println!("{}", message.unwrap_or_else(|| "disconnected".to_string()));
+                        return;
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        eprintln!("Disconnect error ({code}): {message}");
+                        std::process::exit(1);
+                    }
+                    Ok(other) => {
+                        eprintln!("Unexpected response: {other:?}");
+                        std::process::exit(1);
+                    }
+                    Err(err) => {
+                        eprintln!("IPC disconnect request failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             _ => {}
         }
     }

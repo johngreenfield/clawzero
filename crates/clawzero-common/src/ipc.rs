@@ -103,9 +103,13 @@ pub struct NodeStatus {
     pub device_id: Option<String>,
     pub uptime_secs: u64,
     pub connection_state: ConnectionState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_message: Option<String>,
     pub gateway_url: Option<String>,
     pub capabilities: CapabilityConfig,
     pub battery_percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_command: Option<String>,
 }
 
 impl Default for NodeStatus {
@@ -115,15 +119,17 @@ impl Default for NodeStatus {
             device_id: None,
             uptime_secs: 0,
             connection_state: ConnectionState::Disconnected,
+            status_message: None,
             gateway_url: None,
             capabilities: CapabilityConfig::default(),
             battery_percent: None,
+            last_command: None,
         }
     }
 }
 
 /// Local JSON-lines IPC request sent from `clawzero-ui` (or CLI) to `clawzero-daemon`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -133,9 +139,48 @@ pub enum IpcRequest {
         enabled: bool,
     },
     StartPairing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        setup_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         gateway_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
-    Disconnect,
+    Disconnect {
+        #[serde(default)]
+        forget: bool,
+    },
+}
+
+impl std::fmt::Debug for IpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ping => write!(f, "Ping"),
+            Self::Status => write!(f, "Status"),
+            Self::SetCapability {
+                capability,
+                enabled,
+            } => f
+                .debug_struct("SetCapability")
+                .field("capability", capability)
+                .field("enabled", enabled)
+                .finish(),
+            Self::StartPairing {
+                setup_code,
+                gateway_url,
+                token,
+            } => f
+                .debug_struct("StartPairing")
+                .field("setup_code", &setup_code.as_ref().map(|_| "[REDACTED]"))
+                .field("gateway_url", gateway_url)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .finish(),
+            Self::Disconnect { forget } => f
+                .debug_struct("Disconnect")
+                .field("forget", forget)
+                .finish(),
+        }
+    }
 }
 
 /// Local JSON-lines IPC response sent from `clawzero-daemon` to clients.
@@ -168,9 +213,11 @@ mod tests {
                 enabled: true,
             },
             IpcRequest::StartPairing {
+                setup_code: None,
                 gateway_url: Some("wss://gw.example.ts.net".to_string()),
+                token: None,
             },
-            IpcRequest::Disconnect,
+            IpcRequest::Disconnect { forget: false },
         ];
 
         for req in requests {

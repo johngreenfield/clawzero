@@ -1,0 +1,448 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clawzero_common::identity::{
+    verify_challenge_signature, CredentialStore, DeviceAuthPayloadV3, OPENCLAW_PROTOCOL_VERSION,
+};
+use clawzero_common::ipc::{Capability, ConnectionState, IpcEndpoint, IpcResponse};
+use clawzero_common::ipc_client::IpcClient;
+use clawzero_common::protocol::{
+    ConnectParams, ErrorShape, EventFrame, GatewayFrame, NodeInvokeResultParams, RequestFrame,
+    ResponseFrame,
+};
+use clawzero_common::transport::{encode_pairing_setup_code, PairingSetupPayload};
+use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
+use clawzero_daemon::{DaemonState, IpcServer};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::time::sleep;
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("clawzero-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn ipc_endpoint(dir: &std::path::Path) -> IpcEndpoint {
+    #[cfg(target_os = "linux")]
+    {
+        IpcEndpoint::unix(dir.join("ipc.sock"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        IpcEndpoint::tcp("127.0.0.1:0")
+    }
+}
+
+#[tokio::test]
+async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
+    let dir = temp_dir("gw-v4-e2e");
+    let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
+
+    // --- Spin up local mock OpenClaw Gateway WS v4 server ---
+    let gw_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gateway");
+    let gw_addr = gw_listener.local_addr().expect("mock gateway addr");
+    let gw_url = format!("ws://{gw_addr}");
+
+    let approved = Arc::new(AtomicBool::new(false));
+    let connect_count = Arc::new(AtomicUsize::new(0));
+    let observed_camera_advertised = Arc::new(AtomicBool::new(false));
+    let observed_device_token_used = Arc::new(AtomicBool::new(false));
+    let observed_invoke_results: Arc<Mutex<Vec<NodeInvokeResultParams>>> =
+        Arc::new(Mutex::new(Vec::new()));
+
+    let (gw_shutdown_tx, mut gw_shutdown_rx) = watch::channel(false);
+
+    let gw_approved = Arc::clone(&approved);
+    let gw_connects = Arc::clone(&connect_count);
+    let gw_cam_adv = Arc::clone(&observed_camera_advertised);
+    let gw_dt_used = Arc::clone(&observed_device_token_used);
+    let gw_invoke_res = Arc::clone(&observed_invoke_results);
+
+    let gw_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = gw_shutdown_rx.changed() => break,
+                accepted = gw_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let approved = Arc::clone(&gw_approved);
+                    let connects = Arc::clone(&gw_connects);
+                    let cam_adv = Arc::clone(&gw_cam_adv);
+                    let dt_used = Arc::clone(&gw_dt_used);
+                    let invoke_res = Arc::clone(&gw_invoke_res);
+
+                    tokio::spawn(async move {
+                        let Ok(ws) = accept_async(stream).await else { return };
+                        let (mut tx, mut rx) = ws.split();
+
+                        // 1. Send connect.challenge
+                        let nonce = format!("nonce-{}", connects.fetch_add(1, Ordering::SeqCst) + 1);
+                        let ts = 1_737_264_000_000u64;
+                        let challenge = GatewayFrame::Event(EventFrame {
+                            event: "connect.challenge".to_string(),
+                            payload: Some(json!({ "nonce": nonce, "ts": ts })),
+                            seq: Some(0),
+                        });
+                        tx.send(Message::Text(serde_json::to_string(&challenge).unwrap().into()))
+                            .await
+                            .unwrap();
+
+                        // 2. Receive signed connect request
+                        let Some(Ok(Message::Text(raw_req))) = rx.next().await else { return };
+                        let GatewayFrame::Req(RequestFrame { id, method, params }) =
+                            serde_json::from_str(&raw_req).expect("parse connect frame")
+                        else {
+                            panic!("expected req frame");
+                        };
+                        assert_eq!(method, "connect");
+                        let connect_params: ConnectParams =
+                            serde_json::from_value(params.expect("connect params"))
+                                .expect("decode connect params");
+
+                        assert_eq!(connect_params.min_protocol, OPENCLAW_PROTOCOL_VERSION);
+                        assert_eq!(connect_params.max_protocol, OPENCLAW_PROTOCOL_VERSION);
+                        assert_eq!(connect_params.role, "node");
+                        assert_eq!(connect_params.client.id, "node-host");
+                        assert_eq!(connect_params.client.mode, "node");
+                        assert_eq!(connect_params.device.signed_at, ts);
+                        assert_eq!(connect_params.device.nonce, nonce);
+
+                        let auth_token = connect_params.auth.as_ref().and_then(|a| {
+                            a.device_token
+                                .as_deref()
+                                .or(a.bootstrap_token.as_deref())
+                                .or(a.token.as_deref())
+                        });
+
+                        // Verify Ed25519 signature over v3 payload!
+                        let payload_v3 = DeviceAuthPayloadV3 {
+                            device_id: &connect_params.device.id,
+                            client_id: &connect_params.client.id,
+                            client_mode: &connect_params.client.mode,
+                            role: &connect_params.role,
+                            scopes: &[],
+                            signed_at_ms: ts,
+                            token: auth_token,
+                            nonce: &nonce,
+                            platform: Some(&connect_params.client.platform),
+                            device_family: connect_params.client.device_family.as_deref(),
+                        };
+                        assert!(
+                            verify_challenge_signature(
+                                &connect_params.device.public_key,
+                                &payload_v3.build_signing_string(),
+                                &connect_params.device.signature,
+                            ),
+                            "Ed25519 challenge signature must verify!"
+                        );
+
+                        if !approved.load(Ordering::SeqCst) {
+                            // First attempt must carry bootstrapToken and receive PAIRING_REQUIRED.
+                            assert_eq!(
+                                connect_params
+                                    .auth
+                                    .as_ref()
+                                    .and_then(|a| a.bootstrap_token.as_deref()),
+                                Some("qr-bootstrap-secret")
+                            );
+                            let err_res = GatewayFrame::Res(ResponseFrame {
+                                id,
+                                ok: false,
+                                payload: None,
+                                error: Some(ErrorShape {
+                                    code: "UNAUTHORIZED".to_string(),
+                                    message: "device pairing required".to_string(),
+                                    details: Some(json!({
+                                        "code": "PAIRING_REQUIRED",
+                                        "reason": "not-paired",
+                                        "requestId": "req-99"
+                                    })),
+                                    retryable: Some(true),
+                                    retry_after_ms: None,
+                                }),
+                            });
+                            let _ = tx
+                                .send(Message::Text(serde_json::to_string(&err_res).unwrap().into()))
+                                .await;
+                            return;
+                        }
+
+                        let has_device_token = connect_params
+                            .auth
+                            .as_ref()
+                            .and_then(|a| a.device_token.as_deref())
+                            == Some("issued-device-token-abc");
+                        if has_device_token {
+                            dt_used.store(true, Ordering::SeqCst);
+                            assert!(
+                                connect_params
+                                    .auth
+                                    .as_ref()
+                                    .and_then(|a| a.bootstrap_token.as_deref())
+                                    .is_none(),
+                                "one-time bootstrapToken must be cleared after pairing"
+                            );
+                        }
+                        if connect_params.commands.iter().any(|c| c == "camera.snap") {
+                            cam_adv.store(true, Ordering::SeqCst);
+                        }
+
+                        // Send hello-ok with deviceToken on first approval, omit on reconnect to verify both paths
+                        let hello_auth = if has_device_token {
+                            json!({
+                                "method": "device-token",
+                                "role": "node",
+                                "scopes": ["node.invoke"]
+                            })
+                        } else {
+                            json!({
+                                "method": "bootstrap-token",
+                                "deviceToken": "issued-device-token-abc",
+                                "role": "node",
+                                "scopes": ["node.invoke"],
+                                "issuedAtMs": 1_737_264_001_000u64
+                            })
+                        };
+
+                        let hello_res = GatewayFrame::Res(ResponseFrame {
+                            id,
+                            ok: true,
+                            payload: Some(json!({
+                                "type": "hello-ok",
+                                "protocol": 4,
+                                "auth": hello_auth,
+                                "policy": {
+                                    "maxPayload": 204800,
+                                    "maxBufferedBytes": 1048576,
+                                    "tickIntervalMs": 5000
+                                }
+                            })),
+                            error: None,
+                        });
+                        tx.send(Message::Text(serde_json::to_string(&hello_res).unwrap().into()))
+                            .await
+                            .unwrap();
+
+                        // If first connected session, send two node.invoke.request events!
+                        if !has_device_token {
+                            let inv1 = GatewayFrame::Event(EventFrame {
+                                event: "node.invoke.request".to_string(),
+                                payload: Some(json!({
+                                    "id": "inv-1",
+                                    "nodeId": connect_params.device.id,
+                                    "command": "camera.snap"
+                                })),
+                                seq: Some(1),
+                            });
+                            let inv2 = GatewayFrame::Event(EventFrame {
+                                event: "node.invoke.request".to_string(),
+                                payload: Some(json!({
+                                    "id": "inv-2",
+                                    "nodeId": connect_params.device.id,
+                                    "command": "device.status"
+                                })),
+                                seq: Some(2),
+                            });
+                            tx.send(Message::Text(serde_json::to_string(&inv1).unwrap().into()))
+                                .await
+                                .unwrap();
+                            tx.send(Message::Text(serde_json::to_string(&inv2).unwrap().into()))
+                                .await
+                                .unwrap();
+                        }
+
+                        // Collect node.invoke.result frames until closed
+                        while let Some(Ok(msg)) = rx.next().await {
+                            match msg {
+                                Message::Text(txt) => {
+                                    if let Ok(GatewayFrame::Req(req)) =
+                                        serde_json::from_str::<GatewayFrame>(&txt)
+                                    {
+                                        if req.method == "node.invoke.result" {
+                                            if let Some(p) = req.params {
+                                                if let Ok(parsed) =
+                                                    serde_json::from_value::<NodeInvokeResultParams>(p)
+                                                {
+                                                    invoke_res.lock().await.push(parsed);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Message::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // --- Spin up daemon IPC server + Gateway WS loop ---
+    let (gw_cmd_tx, gw_cmd_rx) = mpsc::channel(16);
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone(), credentials_path.clone())
+            .expect("load daemon state")
+            .with_gateway_tx(gw_cmd_tx),
+    ));
+    let ipc_server = IpcServer::bind(&ipc_endpoint(&dir), Arc::clone(&state))
+        .await
+        .expect("bind ipc");
+    let ipc_client = IpcClient::new(ipc_server.bound_endpoint());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let ipc_task = tokio::spawn({
+        let rx = shutdown_rx.clone();
+        async move { ipc_server.serve(rx).await }
+    });
+    let gw_loop_task = tokio::spawn({
+        let st = Arc::clone(&state);
+        let rx = shutdown_rx.clone();
+        async move {
+            run_gateway_loop(
+                st,
+                gw_cmd_rx,
+                rx,
+                GatewayLoopConfig {
+                    initial_backoff: Duration::from_millis(30),
+                    max_backoff: Duration::from_millis(100),
+                    pending_approval_backoff: Duration::from_millis(40),
+                    handshake_timeout: Duration::from_secs(3),
+                },
+            )
+            .await;
+        }
+    });
+
+    // 1. Pair using an `openclaw qr` setup code (oc-pair://...)
+    let qr_payload = PairingSetupPayload {
+        url: gw_url.clone(),
+        urls: None,
+        bootstrap_token: "qr-bootstrap-secret".to_string(),
+        expires_at_ms: None,
+        tls_fingerprint: None,
+    };
+    let setup_code = format!(
+        "oc-pair://{}",
+        encode_pairing_setup_code(&qr_payload).expect("encode setup code")
+    );
+    let pair_resp = ipc_client
+        .start_pairing(Some(setup_code), None, None)
+        .await
+        .expect("start_pairing via setup code");
+    assert!(matches!(pair_resp, IpcResponse::Ok { .. }));
+
+    // 2. Wait for PendingApproval state (requestId: req-99)
+    let mut saw_pending = false;
+    for _ in 0..50 {
+        let st = ipc_client.status().await.expect("status");
+        if st.connection_state == ConnectionState::PendingApproval {
+            assert!(st
+                .status_message
+                .as_deref()
+                .unwrap_or("")
+                .contains("req-99"));
+            saw_pending = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(saw_pending, "daemon should enter PendingApproval");
+
+    // 3. Approve device on mock Gateway -> daemon should connect & persist deviceToken
+    approved.store(true, Ordering::SeqCst);
+
+    let mut saw_connected = false;
+    for _ in 0..50 {
+        let st = ipc_client.status().await.expect("status");
+        if st.connection_state == ConnectionState::Connected
+            && st.last_command.as_deref() == Some("device.status")
+        {
+            saw_connected = true;
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_connected,
+        "daemon should connect and process node.invoke.request"
+    );
+
+    // Verify persisted deviceToken on disk
+    let persisted = CredentialStore::load_or_create(&credentials_path).expect("reload creds");
+    assert_eq!(
+        persisted.grant.as_ref().map(|g| g.device_token.as_str()),
+        Some("issued-device-token-abc")
+    );
+
+    // Verify node.invoke.result responses (camera.snap -> CAPABILITY_DISABLED, device.status -> NOT_IMPLEMENTED)
+    for _ in 0..30 {
+        if observed_invoke_results.lock().await.len() >= 2 {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    {
+        let results = observed_invoke_results.lock().await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].id, "inv-1");
+        assert!(!results[0].ok);
+        assert_eq!(
+            results[0].error.as_ref().and_then(|e| e.code.as_deref()),
+            Some("CAPABILITY_DISABLED")
+        );
+        assert_eq!(results[1].id, "inv-2");
+        assert!(!results[1].ok);
+        assert_eq!(
+            results[1].error.as_ref().and_then(|e| e.code.as_deref()),
+            Some("NOT_IMPLEMENTED")
+        );
+    }
+
+    // 4. Toggle camera capability -> triggers clean reconnect using persisted deviceToken + advertising camera.snap
+    let updated = ipc_client
+        .set_capability(Capability::Camera, true)
+        .await
+        .expect("enable camera");
+    assert!(updated.capabilities.camera_enabled);
+
+    for _ in 0..50 {
+        if observed_device_token_used.load(Ordering::SeqCst)
+            && observed_camera_advertised.load(Ordering::SeqCst)
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        observed_device_token_used.load(Ordering::SeqCst),
+        "reconnect must authenticate with persisted deviceToken"
+    );
+    assert!(
+        observed_camera_advertised.load(Ordering::SeqCst),
+        "reconnect after toggling camera must advertise camera.snap"
+    );
+
+    // 5. Clean disconnect and shutdown
+    let disc = ipc_client.disconnect(false).await.expect("disconnect");
+    assert!(matches!(disc, IpcResponse::Ok { .. }));
+
+    let _ = shutdown_tx.send(true);
+    let _ = gw_shutdown_tx.send(true);
+    let _ = ipc_task.await;
+    let _ = gw_loop_task.await;
+    let _ = gw_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
