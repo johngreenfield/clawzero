@@ -264,9 +264,9 @@ pub fn build_node_capabilities(
     if cfg.camera_enabled {
         caps.push("camera".to_string());
         commands.push("camera.snap".to_string());
-        permissions.insert("camera.snap".to_string(), true);
+        permissions.insert("camera".to_string(), true);
     } else {
-        permissions.insert("camera.snap".to_string(), false);
+        permissions.insert("camera".to_string(), false);
     }
 
     (caps, commands, permissions)
@@ -321,7 +321,7 @@ mod tests {
         let (caps, cmds, perms) = build_node_capabilities(&disabled);
         assert_eq!(caps, vec!["device"]);
         assert_eq!(cmds, vec!["device.info", "device.status"]);
-        assert_eq!(perms.get("camera.snap"), Some(&false));
+        assert_eq!(perms.get("camera"), Some(&false));
 
         let enabled = CapabilityConfig {
             telemetry_enabled: true,
@@ -330,7 +330,7 @@ mod tests {
         let (caps, cmds, perms) = build_node_capabilities(&enabled);
         assert_eq!(caps, vec!["device", "camera"]);
         assert_eq!(cmds, vec!["device.info", "device.status", "camera.snap"]);
-        assert_eq!(perms.get("camera.snap"), Some(&true));
+        assert_eq!(perms.get("camera"), Some(&true));
     }
 
     #[test]

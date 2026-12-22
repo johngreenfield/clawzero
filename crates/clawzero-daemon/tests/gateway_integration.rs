@@ -10,10 +10,11 @@ use clawzero_common::ipc::{Capability, ConnectionState, IpcEndpoint, IpcResponse
 use clawzero_common::ipc_client::IpcClient;
 use clawzero_common::protocol::{
     ConnectParams, ErrorShape, EventFrame, GatewayFrame, NodeInvokeResultParams, RequestFrame,
-    ResponseFrame,
+    ResponseFrame, MAX_NODE_INVOKE_RESULT_BYTES,
 };
 use clawzero_common::transport::{encode_pairing_setup_code, PairingSetupPayload};
 use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
+use clawzero_daemon::telemetry::{DeviceInfoPayload, DeviceStatusPayload};
 use clawzero_daemon::{DaemonState, IpcServer};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -234,7 +235,7 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
                             .await
                             .unwrap();
 
-                        // If first connected session, send two node.invoke.request events!
+                        // If first connected session, send three node.invoke.request events!
                         if !has_device_token {
                             let inv1 = GatewayFrame::Event(EventFrame {
                                 event: "node.invoke.request".to_string(),
@@ -250,14 +251,40 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
                                 payload: Some(json!({
                                     "id": "inv-2",
                                     "nodeId": connect_params.device.id,
-                                    "command": "device.status"
+                                    "command": "device.info"
                                 })),
                                 seq: Some(2),
+                            });
+                            let inv3 = GatewayFrame::Event(EventFrame {
+                                event: "node.invoke.request".to_string(),
+                                payload: Some(json!({
+                                    "id": "inv-3",
+                                    "nodeId": connect_params.device.id,
+                                    "command": "device.status"
+                                })),
+                                seq: Some(3),
                             });
                             tx.send(Message::Text(serde_json::to_string(&inv1).unwrap().into()))
                                 .await
                                 .unwrap();
                             tx.send(Message::Text(serde_json::to_string(&inv2).unwrap().into()))
+                                .await
+                                .unwrap();
+                            tx.send(Message::Text(serde_json::to_string(&inv3).unwrap().into()))
+                                .await
+                                .unwrap();
+                        } else if !connect_params.commands.iter().any(|c| c == "device.status") {
+                            // On reconnect with telemetry disabled, verify device.status returns CAPABILITY_DISABLED
+                            let inv4 = GatewayFrame::Event(EventFrame {
+                                event: "node.invoke.request".to_string(),
+                                payload: Some(json!({
+                                    "id": "inv-4",
+                                    "nodeId": connect_params.device.id,
+                                    "command": "device.status"
+                                })),
+                                seq: Some(4),
+                            });
+                            tx.send(Message::Text(serde_json::to_string(&inv4).unwrap().into()))
                                 .await
                                 .unwrap();
                         }
@@ -387,40 +414,72 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
         Some("issued-device-token-abc")
     );
 
-    // Verify node.invoke.result responses (camera.snap -> CAPABILITY_DISABLED, device.status -> NOT_IMPLEMENTED)
+    // Verify node.invoke.result responses:
+    // - inv-1: camera.snap -> CAPABILITY_DISABLED
+    // - inv-2: device.info -> ok + valid DeviceInfoPayload JSON
+    // - inv-3: device.status -> ok + valid DeviceStatusPayload JSON
     for _ in 0..30 {
-        if observed_invoke_results.lock().await.len() >= 2 {
+        if observed_invoke_results.lock().await.len() >= 3 {
             break;
         }
         sleep(Duration::from_millis(20)).await;
     }
     {
         let results = observed_invoke_results.lock().await;
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
+
         assert_eq!(results[0].id, "inv-1");
         assert!(!results[0].ok);
         assert_eq!(
             results[0].error.as_ref().and_then(|e| e.code.as_deref()),
             Some("CAPABILITY_DISABLED")
         );
+
         assert_eq!(results[1].id, "inv-2");
-        assert!(!results[1].ok);
-        assert_eq!(
-            results[1].error.as_ref().and_then(|e| e.code.as_deref()),
-            Some("NOT_IMPLEMENTED")
-        );
+        assert!(results[1].ok);
+        let info_json = results[1]
+            .payload_json
+            .as_deref()
+            .expect("device.info payloadJSON");
+        assert!(info_json.len() <= MAX_NODE_INVOKE_RESULT_BYTES);
+        let info: DeviceInfoPayload =
+            serde_json::from_str(info_json).expect("valid DeviceInfoPayload");
+        assert_eq!(info.model_identifier, "M5Stack-CardputerZero");
+        assert_eq!(info.app_version, env!("CARGO_PKG_VERSION"));
+        assert!(info.cpu_count >= 1);
+
+        assert_eq!(results[2].id, "inv-3");
+        assert!(results[2].ok);
+        let status_json = results[2]
+            .payload_json
+            .as_deref()
+            .expect("device.status payloadJSON");
+        assert!(status_json.len() <= MAX_NODE_INVOKE_RESULT_BYTES);
+        let status: DeviceStatusPayload =
+            serde_json::from_str(status_json).expect("valid DeviceStatusPayload");
+        assert!(status.memory.total_bytes > 0);
+        assert!(status.storage.total_bytes > 0);
+        assert!(status.cpu.cores >= 1);
+        assert!(status.battery.level_percent.is_some());
     }
 
-    // 4. Toggle camera capability -> triggers clean reconnect using persisted deviceToken + advertising camera.snap
+    // 4. Enable camera & disable telemetry -> triggers reconnect using persisted deviceToken
     let updated = ipc_client
         .set_capability(Capability::Camera, true)
         .await
         .expect("enable camera");
     assert!(updated.capabilities.camera_enabled);
 
+    let updated = ipc_client
+        .set_capability(Capability::Telemetry, false)
+        .await
+        .expect("disable telemetry");
+    assert!(!updated.capabilities.telemetry_enabled);
+
     for _ in 0..50 {
         if observed_device_token_used.load(Ordering::SeqCst)
             && observed_camera_advertised.load(Ordering::SeqCst)
+            && observed_invoke_results.lock().await.len() >= 4
         {
             break;
         }
@@ -434,6 +493,18 @@ async fn full_gateway_v4_pairing_reconnect_and_node_invoke_round_trip() {
         observed_camera_advertised.load(Ordering::SeqCst),
         "reconnect after toggling camera must advertise camera.snap"
     );
+    {
+        let results = observed_invoke_results.lock().await;
+        let inv4 = results
+            .iter()
+            .find(|r| r.id == "inv-4")
+            .expect("inv-4 result when telemetry disabled");
+        assert!(!inv4.ok);
+        assert_eq!(
+            inv4.error.as_ref().and_then(|e| e.code.as_deref()),
+            Some("CAPABILITY_DISABLED")
+        );
+    }
 
     // 5. Clean disconnect and shutdown
     let disc = ipc_client.disconnect(false).await.expect("disconnect");

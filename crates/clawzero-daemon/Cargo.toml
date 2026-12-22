@@ -11,8 +11,12 @@ description = "Persistent non-root OpenClaw Gateway WS v4 node daemon for Cardpu
 clawzero-common.workspace = true
 futures-util.workspace = true
 rustls.workspace = true
+serde = { workspace = true }
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 webpki-roots.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

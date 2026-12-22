@@ -1,4 +1,5 @@
 pub mod gateway;
+pub mod telemetry;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,7 +67,7 @@ impl DaemonState {
             status_message: self.status_message.clone(),
             gateway_url: self.saved_gateway_url(),
             capabilities: self.config.capabilities.clone(),
-            battery_percent: read_battery_percent(
+            battery_percent: telemetry::read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
             last_command: self.last_command.clone(),
@@ -463,41 +464,4 @@ pub async fn wait_for_shutdown_signal() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-}
-
-#[cfg(target_os = "linux")]
-fn read_battery_percent(override_path: Option<&str>) -> Option<u8> {
-    use std::path::Path;
-
-    let parse_capacity = |dir: &Path| -> Option<u8> {
-        let raw = std::fs::read_to_string(dir.join("capacity")).ok()?;
-        let val: u8 = raw.trim().parse().ok()?;
-        Some(val.min(100))
-    };
-
-    if let Some(dir) = override_path {
-        return parse_capacity(Path::new(dir));
-    }
-
-    let known = Path::new("/sys/class/power_supply/bq27220-0");
-    if let Some(pct) = parse_capacity(known) {
-        return Some(pct);
-    }
-
-    let entries = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ps_type = std::fs::read_to_string(path.join("type")).unwrap_or_default();
-        if ps_type.trim().eq_ignore_ascii_case("battery") {
-            if let Some(pct) = parse_capacity(&path) {
-                return Some(pct);
-            }
-        }
-    }
-    None
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_battery_percent(_override_path: Option<&str>) -> Option<u8> {
-    None
 }

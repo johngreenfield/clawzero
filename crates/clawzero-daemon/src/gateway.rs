@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clawzero_common::config::CapabilityConfig;
+use clawzero_common::config::{CapabilityConfig, HardwareOverrides};
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{DeviceAuthPayloadV3, DeviceGrant, OPENCLAW_PROTOCOL_VERSION};
 use clawzero_common::ipc::ConnectionState;
@@ -27,6 +27,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
+use crate::telemetry::{collect_device_info, collect_device_status};
 use crate::DaemonState;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -476,7 +477,9 @@ async fn run_single_session(
         };
 
         let platform = std::env::consts::OS;
-        let device_family = "CardputerZero";
+        // Match upstream `normalizePlatformId(platform, deviceFamily)` so Linux nodes
+        // classify as `linux` rather than `unknown`. Hardware identity is in `modelIdentifier`.
+        let device_family = platform;
         let payload_v3 = DeviceAuthPayloadV3 {
             device_id: identity.device_id(),
             client_id: GATEWAY_CLIENT_ID_NODE_HOST,
@@ -842,50 +845,24 @@ where
     .map_err(|_| ConnectResponseError::Other("timed out awaiting hello-ok".to_string()))?
 }
 
-/// Dispatch an incoming `node.invoke.request` into a structured `node.invoke.result`.
-///
-/// Skeleton ready for CZ-5 (`device.info`/`device.status`) and CZ-6 (`camera.snap`).
+/// Dispatch an incoming `node.invoke.request` into a structured `node.invoke.result`
+/// with timeout and payload-size guards.
 async fn dispatch_node_invoke(
     state: &Arc<Mutex<DaemonState>>,
     req: &NodeInvokeRequest,
 ) -> NodeInvokeResultParams {
-    let caps: CapabilityConfig = {
+    let (caps, hardware): (CapabilityConfig, HardwareOverrides) = {
         let mut guard = state.lock().await;
         guard.record_last_command(req.command.clone());
-        guard.config().capabilities.clone()
+        (
+            guard.config().capabilities.clone(),
+            guard.config().hardware.clone(),
+        )
     };
 
-    let (code, message) = match req.command.as_str() {
-        "device.info" | "device.status" => {
-            if !caps.telemetry_enabled {
-                (
-                    "CAPABILITY_DISABLED",
-                    format!("{} is disabled by user configuration", req.command),
-                )
-            } else {
-                (
-                    "NOT_IMPLEMENTED",
-                    format!("{} handler pending CZ-5", req.command),
-                )
-            }
-        }
-        "camera.snap" => {
-            if !caps.camera_enabled {
-                (
-                    "CAPABILITY_DISABLED",
-                    "camera.snap is disabled by user configuration".to_string(),
-                )
-            } else {
-                (
-                    "NOT_IMPLEMENTED",
-                    "camera.snap handler pending CZ-6".to_string(),
-                )
-            }
-        }
-        other => ("NOT_IMPLEMENTED", format!("unsupported command '{other}'")),
-    };
+    let invoke_timeout = Duration::from_millis(req.timeout_ms.unwrap_or(5_000).clamp(500, 10_000));
 
-    NodeInvokeResultParams {
+    let make_err = |code: &str, message: String| NodeInvokeResultParams {
         id: req.id.clone(),
         node_id: req.node_id.clone(),
         ok: false,
@@ -895,5 +872,103 @@ async fn dispatch_node_invoke(
             code: Some(code.to_string()),
             message: Some(message),
         }),
+    };
+
+    match req.command.as_str() {
+        "device.info" => {
+            if !caps.telemetry_enabled {
+                return make_err(
+                    "CAPABILITY_DISABLED",
+                    "device.info is disabled by user configuration".to_string(),
+                );
+            }
+            let work = timeout(invoke_timeout, async {
+                let info = collect_device_info();
+                serde_json::to_string(&info)
+            })
+            .await;
+            encode_bounded_invoke_result(req, work)
+        }
+        "device.status" => {
+            if !caps.telemetry_enabled {
+                return make_err(
+                    "CAPABILITY_DISABLED",
+                    "device.status is disabled by user configuration".to_string(),
+                );
+            }
+            let work = timeout(invoke_timeout, async move {
+                let status = collect_device_status(&hardware);
+                serde_json::to_string(&status)
+            })
+            .await;
+            encode_bounded_invoke_result(req, work)
+        }
+        "camera.snap" => {
+            if !caps.camera_enabled {
+                make_err(
+                    "CAPABILITY_DISABLED",
+                    "camera.snap is disabled by user configuration".to_string(),
+                )
+            } else {
+                make_err(
+                    "NOT_IMPLEMENTED",
+                    "camera.snap handler pending CZ-6".to_string(),
+                )
+            }
+        }
+        other => make_err("NOT_IMPLEMENTED", format!("unsupported command '{other}'")),
+    }
+}
+
+fn encode_bounded_invoke_result(
+    req: &NodeInvokeRequest,
+    outcome: Result<Result<String, serde_json::Error>, tokio::time::error::Elapsed>,
+) -> NodeInvokeResultParams {
+    match outcome {
+        Ok(Ok(json)) if json.len() <= MAX_NODE_INVOKE_RESULT_BYTES => NodeInvokeResultParams {
+            id: req.id.clone(),
+            node_id: req.node_id.clone(),
+            ok: true,
+            payload: None,
+            payload_json: Some(json),
+            error: None,
+        },
+        Ok(Ok(json)) => NodeInvokeResultParams {
+            id: req.id.clone(),
+            node_id: req.node_id.clone(),
+            ok: false,
+            payload: None,
+            payload_json: None,
+            error: Some(NodeInvokeError {
+                code: Some("PAYLOAD_TOO_LARGE".to_string()),
+                message: Some(format!(
+                    "result payload ({} bytes) exceeds {} byte limit",
+                    json.len(),
+                    MAX_NODE_INVOKE_RESULT_BYTES
+                )),
+            }),
+        },
+        Ok(Err(err)) => NodeInvokeResultParams {
+            id: req.id.clone(),
+            node_id: req.node_id.clone(),
+            ok: false,
+            payload: None,
+            payload_json: None,
+            error: Some(NodeInvokeError {
+                code: Some("INTERNAL_ERROR".to_string()),
+                message: Some(format!("failed to serialize telemetry payload: {err}")),
+            }),
+        },
+        Err(_) => NodeInvokeResultParams {
+            id: req.id.clone(),
+            node_id: req.node_id.clone(),
+            ok: false,
+            payload: None,
+            payload_json: None,
+            error: Some(NodeInvokeError {
+                code: Some("TIMEOUT".to_string()),
+                message: Some(format!("command '{}' timed out", req.command)),
+            }),
+        },
     }
 }

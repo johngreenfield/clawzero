@@ -102,7 +102,9 @@ version = "0.1.0"
 dependencies = [
  "clawzero-common",
  "futures-util",
+ "libc",
  "rustls",
+ "serde",
  "serde_json",
  "sha2",
  "tokio",
