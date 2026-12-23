@@ -872,4 +872,42 @@ mod tests {
             assert!(canvas.non_zero_pixels() > 100);
         }
     }
+
+    #[test]
+    #[ignore]
+    fn export_store_screenshots_ppm() {
+        let out_dir = std::env::var("CLAWZERO_SCREENSHOT_OUT_DIR")
+            .unwrap_or_else(|_| "docs/screenshots".to_string());
+        std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
+
+        let mut canvas = Canvas::new();
+        let mut state = AppState::new();
+        state.apply_status(NodeStatus {
+            daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+            device_id: Some("7a4f91c208e53b1094d62c8e1f03ab42".to_string()),
+            uptime_secs: 5120,
+            connection_state: ConnectionState::Connected,
+            status_message: Some("Connected to OpenClaw Gateway".to_string()),
+            gateway_url: Some("wss://openclaw.example.com".to_string()),
+            battery_percent: Some(84),
+            last_command: Some("device.status".to_string()),
+            ..NodeStatus::default()
+        });
+
+        let screens = [
+            (Screen::Status, "status.ppm"),
+            (Screen::Connect, "connect.ppm"),
+            (Screen::Capabilities, "capabilities.ppm"),
+        ];
+
+        for (screen, filename) in screens {
+            state.screen = screen;
+            render_app(&state, &mut canvas);
+            let rgb = canvas.to_rgb888();
+            let mut ppm = format!("P6\n{DISPLAY_WIDTH} {DISPLAY_HEIGHT}\n255\n").into_bytes();
+            ppm.extend_from_slice(&rgb);
+            std::fs::write(std::path::Path::new(&out_dir).join(filename), ppm)
+                .expect("write ppm screenshot");
+        }
+    }
 }

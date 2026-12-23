@@ -2,6 +2,16 @@
 
 All notable changes to **ClawZero** are documented in this file.
 
+## [0.1.1] - 2026-12-23
+
+CardputerZero AppStore packaging compliance and Store listing polish.
+
+### Changed
+- **Store-Compliant Maintainer Scripts (`packaging/`):**
+  - Removed `rm -rf` on absolute paths from `packaging/postrm`; systemd now owns `/run/clawzero` cleanup via `RuntimeDirectory=clawzero`, while `purge` removes only `config.json` and `credentials.json` safely without triggering the dev-portal root/home deletion check.
+  - Removed `chmod` and manual directory/config creation from `packaging/postinst`; `clawzero-daemon.service` sets `ConfigurationDirectory=clawzero` + `ConfigurationDirectoryMode=0750`, and `clawzero-daemon` atomically initializes `/etc/clawzero/config.json` (`0600`) on first startup if absent.
+- **AppStore Manifest & Screenshots:** Updated `app-builder.json` to `0.1.1` with verified unique `share_code` (`CLWZ`), full 7-key `permissions`, localized metadata, and 3 crisp 320×170 PNG screenshots (`docs/screenshots/{status,connect,capabilities}.png`) rendered directly from `clawzero-ui`.
+
 ## [0.1.0] - 2026-12-23
 
 Initial v0.1.0 release — an all-Rust OpenClaw Gateway WS v4 companion node daemon and 320×170 Launcher UI for the M5Stack Cardputer Zero, live-verified on physical hardware (~3.9 MB daemon RSS).

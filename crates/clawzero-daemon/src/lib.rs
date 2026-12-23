@@ -38,9 +38,12 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    /// Load persisted config and Ed25519 credentials (creating a new identity if absent).
+    /// Load persisted config and Ed25519 credentials (creating defaults if absent).
     pub fn load(config_path: PathBuf, credentials_path: PathBuf) -> Result<Self, ClawZeroError> {
         let config = ClawZeroConfig::load(&config_path)?;
+        if !config_path.exists() {
+            config.save_atomic(&config_path)?;
+        }
         let credentials = CredentialStore::load_or_create(&credentials_path)?;
         Ok(Self {
             config,

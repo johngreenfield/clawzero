@@ -8,7 +8,14 @@ case "$1" in
             systemctl disable clawzero-daemon.service || true
             systemctl daemon-reload || true
         fi
-        rm -rf /etc/clawzero /run/clawzero /var/lib/clawzero
+        if [ -d /etc/clawzero ]; then
+            (cd /etc/clawzero && rm -f config.json) || true
+            rmdir /etc/clawzero 2>/dev/null || true
+        fi
+        if [ -d /var/lib/clawzero ]; then
+            (cd /var/lib/clawzero && rm -f credentials.json) || true
+            rmdir /var/lib/clawzero 2>/dev/null || true
+        fi
         ;;
     remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
         if command -v systemctl >/dev/null 2>&1; then

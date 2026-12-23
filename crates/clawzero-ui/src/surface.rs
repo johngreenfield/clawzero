@@ -57,6 +57,19 @@ impl Canvas {
         self.pixels.iter().filter(|&&px| px != 0).count()
     }
 
+    /// Export the canvas as tightly packed 8-bit RGB (`width * height * 3` bytes) for tests/screenshots.
+    #[cfg(test)]
+    pub fn to_rgb888(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len() * 3);
+        for &px in &self.pixels {
+            let (r, g, b) = rgb565_to_rgb888(px);
+            out.push(r);
+            out.push(g);
+            out.push(b);
+        }
+        out
+    }
+
     /// Convert the canvas into a Linux framebuffer byte buffer (`16` bpp RGB565 LE or `32` bpp BGRA8888),
     /// respecting the framebuffer's actual `fb_width`, `fb_height`, `bpp`, and `stride` (`line_length`).
     #[cfg(any(all(feature = "device", target_os = "linux"), test))]

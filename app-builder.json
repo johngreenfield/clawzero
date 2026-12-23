@@ -1,18 +1,20 @@
 {
   "package_name": "clawzero",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "app_name": "ClawZero",
   "bin_name": "clawzero-ui",
   "description": "OpenClaw companion node daemon and 320x170 Launcher UI for M5Stack Cardputer Zero",
   "store": {
     "summary": "OpenClaw companion node and 320x170 Launcher UI for Cardputer Zero",
-    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node. It bundles a non-root background node daemon (device.info, device.status, and opt-in camera.snap) with a fast 320x170 Launcher UI for status, QR/mDNS/manual pairing, and capability controls.",
+    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node (~4 MB RAM). It pairs a non-root background systemd daemon (device.info, device.status, and opt-in IMX219 camera.snap) with a crisp 320x170 Launcher UI featuring live QR code scanning, hardened LAN mDNS discovery, manual URL pairing, and opt-in capability toggles.",
     "categories": [
-      "AI",
-      "Hardware & IoT"
+      "Hardware & IoT",
+      "System Tools"
     ],
     "screenshots": [
-      "screenshots/status.png"
+      "docs/screenshots/status.png",
+      "docs/screenshots/connect.png",
+      "docs/screenshots/capabilities.png"
     ],
     "icon": "packaging/icon.png",
     "license": "MIT",
@@ -31,6 +33,11 @@
       "background_service": true,
       "external_display": false
     },
-    "locales": {}
+    "locales": {
+      "zh-CN": {
+        "title": "ClawZero",
+        "summary": "适用于 Cardputer Zero 的 OpenClaw 伴侣节点守护进程与 320x170 启动器界面"
+      }
+    }
   }
 }
