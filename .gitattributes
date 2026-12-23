@@ -4,3 +4,4 @@
 *.service text eol=lf
 packaging/postinst text eol=lf
 packaging/prerm text eol=lf
+packaging/postrm text eol=lf

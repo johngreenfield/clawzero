@@ -5,6 +5,36 @@ if ! id -u clawzero >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin clawzero
 fi
 
+for grp in video i2c input audio render; do
+    if getent group "$grp" >/dev/null 2>&1; then
+        usermod -a -G "$grp" clawzero || true
+    fi
+done
+
+# Initialize private config/state directories (0700) without clobbering existing credentials on upgrade.
+install -d -m 0700 -o clawzero -g video /etc/clawzero
+install -d -m 0700 -o clawzero -g video /var/lib/clawzero
+
+if [ ! -f /etc/clawzero/config.json ]; then
+    cat > /etc/clawzero/config.json <<'EOF'
+{
+  "gateway_url": null,
+  "capabilities": {
+    "telemetry_enabled": true,
+    "camera_enabled": false
+  },
+  "hardware": {
+    "framebuffer_path": null,
+    "keyboard_evdev_path": null,
+    "power_supply_path": null,
+    "camera_rotation": 180
+  }
+}
+EOF
+    chown clawzero:video /etc/clawzero/config.json
+    chmod 0600 /etc/clawzero/config.json
+fi
+
 if command -v systemctl >/dev/null 2>&1 && [ -f "/lib/systemd/system/clawzero-daemon.service" ]; then
     systemctl daemon-reload || true
     systemctl enable clawzero-daemon.service || true

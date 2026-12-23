@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    purge)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl stop clawzero-daemon.service || true
+            systemctl disable clawzero-daemon.service || true
+            systemctl daemon-reload || true
+        fi
+        rm -rf /etc/clawzero /run/clawzero /var/lib/clawzero
+        ;;
+    remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+esac
+
+exit 0
