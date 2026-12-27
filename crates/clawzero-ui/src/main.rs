@@ -114,15 +114,20 @@ async fn main() {
             }
             "--set-capability" => {
                 let (Some(cap_arg), Some(val_arg)) = (args.get(2), args.get(3)) else {
-                    eprintln!("Usage: clawzero-ui --set-capability <telemetry|camera> <on|off>");
+                    eprintln!(
+                        "Usage: clawzero-ui --set-capability <telemetry|camera|mic|speaker|chime> <on|off>"
+                    );
                     std::process::exit(2);
                 };
                 let capability = match cap_arg.to_ascii_lowercase().as_str() {
                     "telemetry" => Capability::Telemetry,
                     "camera" => Capability::Camera,
+                    "mic" => Capability::Mic,
+                    "speaker" => Capability::Speaker,
+                    "chime" => Capability::Chime,
                     other => {
                         eprintln!(
-                            "Unknown capability '{other}' (expected 'telemetry' or 'camera')"
+                            "Unknown capability '{other}' (expected 'telemetry', 'camera', 'mic', 'speaker', or 'chime')"
                         );
                         std::process::exit(2);
                     }

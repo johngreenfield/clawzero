@@ -4,7 +4,9 @@ use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::identity::CredentialStore;
 use clawzero_common::ipc::IpcEndpoint;
 use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
-use clawzero_daemon::{wait_for_shutdown_signal, DaemonState, IpcServer};
+use clawzero_daemon::{
+    run_notification_chime_loop, wait_for_shutdown_signal, DaemonState, IpcServer,
+};
 use tokio::sync::{mpsc, watch, Mutex};
 
 #[tokio::main(flavor = "current_thread")]
@@ -62,11 +64,18 @@ async fn main() {
         .await;
     });
 
+    let chime_state = Arc::clone(&state);
+    let chime_shutdown = shutdown_rx.clone();
+    let chime_task = tokio::spawn(async move {
+        run_notification_chime_loop(chime_state, chime_shutdown).await;
+    });
+
     if let Err(err) = server.serve(shutdown_rx).await {
         eprintln!("clawzero-daemon: server error: {err}");
         std::process::exit(1);
     }
 
     let _ = gateway_task.await;
+    let _ = chime_task.await;
     println!("clawzero-daemon: shut down cleanly");
 }

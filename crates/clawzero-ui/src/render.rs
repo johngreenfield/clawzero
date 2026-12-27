@@ -357,6 +357,21 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
         .as_ref()
         .map(|s| s.camera_rotation)
         .unwrap_or(clawzero_common::config::DEFAULT_CAMERA_ROTATION);
+    let mic_on = state
+        .status
+        .as_ref()
+        .map(|s| s.audio_mic_enabled)
+        .unwrap_or(false);
+    let spkr_on = state
+        .status
+        .as_ref()
+        .map(|s| s.audio_speaker_enabled)
+        .unwrap_or(false);
+    let chime_on = state
+        .status
+        .as_ref()
+        .map(|s| s.notify_chime_enabled)
+        .unwrap_or(true);
 
     let start = state.caps_scroll;
     let end = (start + CAPS_VISIBLE_ROWS).min(total);
@@ -410,6 +425,31 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
             2 => (cam_res.as_str().to_string(), ACCENT_CYAN),
             3 => (format!("{cam_qual}"), ACCENT_CYAN),
             4 => (format!("{cam_rot} deg"), ACCENT_CYAN),
+            5 => (
+                if mic_on {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if mic_on { BADGE_ONLINE } else { TEXT_MUTED },
+            ),
+            6 => (
+                if spkr_on {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if spkr_on { BADGE_ONLINE } else { TEXT_MUTED },
+            ),
+            7 => {
+                if !chime_on {
+                    ("[OFF]".to_string(), TEXT_MUTED)
+                } else if spkr_on {
+                    ("[ ON]".to_string(), BADGE_ONLINE)
+                } else {
+                    ("[MUT]".to_string(), BADGE_PAIRING)
+                }
+            }
             _ => (String::new(), TEXT_MUTED),
         };
         let val_x = (DISPLAY_WIDTH as i32) - 10 - (val_text.len() as i32) * 6;

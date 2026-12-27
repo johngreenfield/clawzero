@@ -22,12 +22,19 @@ pub const DEFAULT_CAMERA_QUALITY: u8 = 75;
 /// Default IMX219 sensor rotation on Cardputer Zero (`0` or `180`).
 pub const DEFAULT_CAMERA_ROTATION: u16 = 180;
 
+/// Default ALSA device for Cardputer Zero onboard ES8389 audio codec.
+pub const DEFAULT_AUDIO_DEVICE: &str = "plughw:CARD=ES8389Audio,DEV=0";
+
 pub fn default_camera_quality() -> u8 {
     DEFAULT_CAMERA_QUALITY
 }
 
 pub fn default_camera_rotation() -> u16 {
     DEFAULT_CAMERA_ROTATION
+}
+
+pub fn default_audio_device() -> String {
+    DEFAULT_AUDIO_DEVICE.to_string()
 }
 
 /// Supported persisted resolution presets for `camera.snap`.
@@ -122,6 +129,18 @@ pub struct ClawZeroConfig {
     /// Default `camera.snap` rotation in degrees (`0` or `180`).
     #[serde(default = "default_camera_rotation")]
     pub camera_rotation: u16,
+    /// Opt-in microphone capture (`audio.record`; disabled by default).
+    #[serde(default)]
+    pub audio_mic_enabled: bool,
+    /// Opt-in speaker playback (`audio.play`; disabled by default).
+    #[serde(default)]
+    pub audio_speaker_enabled: bool,
+    /// Play a short chime on incoming non-passive `system.notify` when speaker is enabled.
+    #[serde(default = "default_true")]
+    pub notify_chime_enabled: bool,
+    /// ALSA PCM device string for `arecord` / `aplay`.
+    #[serde(default = "default_audio_device")]
+    pub audio_device: String,
     /// Optional explicit hardware device path overrides.
     #[serde(default)]
     pub hardware: HardwareOverrides,
@@ -135,6 +154,10 @@ impl Default for ClawZeroConfig {
             camera_resolution: CameraResolution::default(),
             camera_quality: DEFAULT_CAMERA_QUALITY,
             camera_rotation: DEFAULT_CAMERA_ROTATION,
+            audio_mic_enabled: false,
+            audio_speaker_enabled: false,
+            notify_chime_enabled: true,
+            audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             hardware: HardwareOverrides::default(),
         }
     }
@@ -325,6 +348,10 @@ mod tests {
             camera_resolution: CameraResolution::Fhd1920x1080,
             camera_quality: 90,
             camera_rotation: 0,
+            audio_mic_enabled: true,
+            audio_speaker_enabled: true,
+            notify_chime_enabled: false,
+            audio_device: "plughw:CARD=ES8389Audio,DEV=0".to_string(),
             hardware: HardwareOverrides::default(),
         };
 
@@ -357,6 +384,10 @@ mod tests {
         assert_eq!(parsed.camera_quality, 75);
         assert_eq!(parsed.camera_rotation, 180);
         assert_eq!(parsed.effective_camera_rotation(), 180);
+        assert!(!parsed.audio_mic_enabled);
+        assert!(!parsed.audio_speaker_enabled);
+        assert!(parsed.notify_chime_enabled);
+        assert_eq!(parsed.audio_device, DEFAULT_AUDIO_DEVICE);
     }
 
     #[test]
@@ -377,6 +408,10 @@ mod tests {
             camera_resolution: CameraResolution::Vga640x480,
             camera_quality: 60,
             camera_rotation: 180,
+            audio_mic_enabled: true,
+            audio_speaker_enabled: false,
+            notify_chime_enabled: true,
+            audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             hardware: HardwareOverrides::default(),
         };
 

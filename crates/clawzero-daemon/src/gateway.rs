@@ -3,16 +3,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clawzero_common::config::{CapabilityConfig, HardwareOverrides};
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{DeviceAuthPayloadV3, DeviceGrant, OPENCLAW_PROTOCOL_VERSION};
 use clawzero_common::ipc::ConnectionState;
 use clawzero_common::protocol::{
-    build_node_capabilities, detect_device_token_rejected, detect_pairing_required, ConnectAuth,
-    ConnectChallengePayload, ConnectClientInfo, ConnectParams, EventFrame, GatewayFrame,
-    HelloOkPayload, NodeInvokeError, NodeInvokeRequest, NodeInvokeResultParams, RequestFrame,
-    ResponseFrame, GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE, GATEWAY_ROLE_NODE,
-    MAX_NODE_INVOKE_RESULT_BYTES,
+    build_node_capabilities_from_config, detect_device_token_rejected, detect_pairing_required,
+    ConnectAuth, ConnectChallengePayload, ConnectClientInfo, ConnectParams, EventFrame,
+    GatewayFrame, HelloOkPayload, NodeInvokeError, NodeInvokeRequest, NodeInvokeResultParams,
+    RequestFrame, ResponseFrame, GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE,
+    GATEWAY_ROLE_NODE, MAX_AUDIO_INVOKE_RESULT_BYTES, MAX_NODE_INVOKE_RESULT_BYTES,
 };
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -515,7 +514,7 @@ async fn run_single_session(
             }
         };
 
-        let (caps, commands, permissions) = build_node_capabilities(&guard.config().capabilities);
+        let (caps, commands, permissions) = build_node_capabilities_from_config(guard.config());
 
         let params = ConnectParams {
             min_protocol: OPENCLAW_PROTOCOL_VERSION,
@@ -886,10 +885,14 @@ async fn dispatch_node_invoke(
     state: &Arc<Mutex<DaemonState>>,
     req: &NodeInvokeRequest,
 ) -> NodeInvokeResultParams {
-    let (caps, hardware, camera_defaults): (
-        CapabilityConfig,
-        HardwareOverrides,
-        CameraSnapDefaults,
+    let (
+        caps,
+        hardware,
+        camera_defaults,
+        audio_mic_enabled,
+        audio_speaker_enabled,
+        audio_device,
+        audio_engine,
     ) = {
         let mut guard = state.lock().await;
         guard.record_last_command(req.command.clone());
@@ -902,6 +905,10 @@ async fn dispatch_node_invoke(
                 quality: cfg.camera_quality,
                 rotation: cfg.effective_camera_rotation(),
             },
+            cfg.audio_mic_enabled,
+            cfg.audio_speaker_enabled,
+            cfg.audio_device.clone(),
+            guard.audio_engine(),
         )
     };
 
@@ -1005,6 +1012,48 @@ async fn dispatch_node_invoke(
             }
             Err(msg) => make_err("INVALID_PARAMS", msg),
         },
+        "audio.record" => {
+            if !audio_mic_enabled {
+                make_err(
+                    "CAPABILITY_DISABLED",
+                    "audio.record is disabled by user configuration".to_string(),
+                )
+            } else {
+                match audio_engine
+                    .record(&audio_device, req.params_json.as_deref())
+                    .await
+                {
+                    Ok(payload) => {
+                        let work = Ok(serde_json::to_string(&payload));
+                        encode_bounded_invoke_result_with_limit(
+                            req,
+                            work,
+                            MAX_AUDIO_INVOKE_RESULT_BYTES,
+                        )
+                    }
+                    Err(err) => make_err(err.code(), err.message().to_string()),
+                }
+            }
+        }
+        "audio.play" => {
+            if !audio_speaker_enabled {
+                make_err(
+                    "CAPABILITY_DISABLED",
+                    "audio.play is disabled by user configuration".to_string(),
+                )
+            } else {
+                match audio_engine
+                    .play(&audio_device, req.params_json.as_deref())
+                    .await
+                {
+                    Ok(payload) => {
+                        let work = Ok(serde_json::to_string(&payload));
+                        encode_bounded_invoke_result(req, work)
+                    }
+                    Err(err) => make_err(err.code(), err.message().to_string()),
+                }
+            }
+        }
         other => make_err("NOT_IMPLEMENTED", format!("unsupported command '{other}'")),
     }
 }
@@ -1013,8 +1062,16 @@ fn encode_bounded_invoke_result(
     req: &NodeInvokeRequest,
     outcome: Result<Result<String, serde_json::Error>, tokio::time::error::Elapsed>,
 ) -> NodeInvokeResultParams {
+    encode_bounded_invoke_result_with_limit(req, outcome, MAX_NODE_INVOKE_RESULT_BYTES)
+}
+
+fn encode_bounded_invoke_result_with_limit(
+    req: &NodeInvokeRequest,
+    outcome: Result<Result<String, serde_json::Error>, tokio::time::error::Elapsed>,
+    max_bytes: usize,
+) -> NodeInvokeResultParams {
     match outcome {
-        Ok(Ok(json)) if json.len() <= MAX_NODE_INVOKE_RESULT_BYTES => NodeInvokeResultParams {
+        Ok(Ok(json)) if json.len() <= max_bytes => NodeInvokeResultParams {
             id: req.id.clone(),
             node_id: req.node_id.clone(),
             ok: true,
@@ -1033,7 +1090,7 @@ fn encode_bounded_invoke_result(
                 message: Some(format!(
                     "result payload ({} bytes) exceeds {} byte limit",
                     json.len(),
-                    MAX_NODE_INVOKE_RESULT_BYTES
+                    max_bytes
                 )),
             }),
         },

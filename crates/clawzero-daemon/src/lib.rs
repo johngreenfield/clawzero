@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod camera;
 pub mod discovery;
 pub mod gateway;
@@ -22,6 +23,7 @@ use clawzero_common::transport::{
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
+use crate::audio::{select_notification_chime, AudioEngine};
 use crate::gateway::GatewayCommand;
 use crate::notifications::{
     now_unix_secs, NotificationEvent, NotificationStore, SanitizedNotification,
@@ -41,6 +43,7 @@ pub struct DaemonState {
     last_command_at: Option<u64>,
     notifications: NotificationStore,
     notification_tx: broadcast::Sender<NotificationEvent>,
+    audio: AudioEngine,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
 }
 
@@ -65,8 +68,14 @@ impl DaemonState {
             last_command_at: None,
             notifications: NotificationStore::new(),
             notification_tx,
+            audio: AudioEngine::new(),
             gateway_tx: None,
         })
+    }
+
+    /// Return a cloneable handle to the shared ALSA [`AudioEngine`] (mutex-guarded).
+    pub fn audio_engine(&self) -> AudioEngine {
+        self.audio.clone()
     }
 
     /// Attach a channel for sending live control commands to the Gateway WS loop.
@@ -93,6 +102,10 @@ impl DaemonState {
             camera_resolution: self.config.camera_resolution,
             camera_quality: self.config.camera_quality,
             camera_rotation: self.config.effective_camera_rotation(),
+            audio_mic_enabled: self.config.audio_mic_enabled,
+            audio_speaker_enabled: self.config.audio_speaker_enabled,
+            notify_chime_enabled: self.config.notify_chime_enabled,
+            audio_device: self.config.audio_device.clone(),
             battery_percent: telemetry::read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
@@ -164,6 +177,46 @@ impl DaemonState {
     }
 }
 
+/// Background listener that plays a non-blocking speaker chime on incoming `system.notify` events
+/// when `audio_speaker_enabled && notify_chime_enabled` and `priority != Passive`.
+pub async fn run_notification_chime_loop(
+    state: Arc<Mutex<DaemonState>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut notif_rx = state.lock().await.subscribe_notifications();
+
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            recv = notif_rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        let (speaker_on, chime_on, device, audio) = {
+                            let guard = state.lock().await;
+                            let cfg = guard.config();
+                            (
+                                cfg.audio_speaker_enabled,
+                                cfg.notify_chime_enabled,
+                                cfg.audio_device.clone(),
+                                guard.audio_engine(),
+                            )
+                        };
+                        if let Some(tone) = select_notification_chime(speaker_on, chime_on, ev.priority) {
+                            let _ = audio.try_play_chime_nonblocking(&device, tone).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
 /// Process a single decoded [`IpcRequest`] against shared [`DaemonState`].
 pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcResponse {
     match req {
@@ -187,19 +240,38 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             enabled,
         } => {
             let mut guard = state.lock().await;
-            let prev = guard.config.capabilities.clone();
+            let prev_cfg = guard.config.clone();
+            let mut advertised_changed = false;
             match capability {
-                Capability::Telemetry => guard.config.capabilities.telemetry_enabled = enabled,
-                Capability::Camera => guard.config.capabilities.camera_enabled = enabled,
+                Capability::Telemetry => {
+                    advertised_changed = guard.config.capabilities.telemetry_enabled != enabled;
+                    guard.config.capabilities.telemetry_enabled = enabled;
+                }
+                Capability::Camera => {
+                    advertised_changed = guard.config.capabilities.camera_enabled != enabled;
+                    guard.config.capabilities.camera_enabled = enabled;
+                }
+                Capability::Mic => {
+                    advertised_changed = guard.config.audio_mic_enabled != enabled;
+                    guard.config.audio_mic_enabled = enabled;
+                }
+                Capability::Speaker => {
+                    advertised_changed = guard.config.audio_speaker_enabled != enabled;
+                    guard.config.audio_speaker_enabled = enabled;
+                }
+                Capability::Chime => {
+                    // Toggling notify_chime does not alter advertised Gateway commands.
+                    guard.config.notify_chime_enabled = enabled;
+                }
             }
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
-                guard.config.capabilities = prev;
+                guard.config = prev_cfg;
                 return IpcResponse::Error {
                     code: "config_save_failed".to_string(),
                     message: err.to_string(),
                 };
             }
-            if guard.config.capabilities != prev {
+            if advertised_changed {
                 guard.send_gateway_cmd(GatewayCommand::Reconnect);
             }
             IpcResponse::Status(guard.status_snapshot())

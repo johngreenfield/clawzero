@@ -4,9 +4,13 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    default_camera_quality, default_camera_rotation, CameraResolution, CapabilityConfig,
-    DEFAULT_CAMERA_QUALITY, DEFAULT_CAMERA_ROTATION,
+    default_audio_device, default_camera_quality, default_camera_rotation, CameraResolution,
+    CapabilityConfig, DEFAULT_AUDIO_DEVICE, DEFAULT_CAMERA_QUALITY, DEFAULT_CAMERA_ROTATION,
 };
+
+fn default_true() -> bool {
+    true
+}
 
 /// Default Linux Unix domain socket path for `clawzero-daemon`.
 pub const DEFAULT_LINUX_IPC_SOCK: &str = "/run/clawzero/ipc.sock";
@@ -86,6 +90,9 @@ impl std::fmt::Display for IpcEndpoint {
 pub enum Capability {
     Telemetry,
     Camera,
+    Mic,
+    Speaker,
+    Chime,
 }
 
 /// Connection lifecycle state between `clawzero-daemon` and the OpenClaw Gateway.
@@ -149,6 +156,14 @@ pub struct NodeStatus {
     pub camera_quality: u8,
     #[serde(default = "default_camera_rotation")]
     pub camera_rotation: u16,
+    #[serde(default)]
+    pub audio_mic_enabled: bool,
+    #[serde(default)]
+    pub audio_speaker_enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_chime_enabled: bool,
+    #[serde(default = "default_audio_device")]
+    pub audio_device: String,
     pub battery_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_command: Option<String>,
@@ -171,6 +186,10 @@ impl Default for NodeStatus {
             camera_resolution: CameraResolution::default(),
             camera_quality: DEFAULT_CAMERA_QUALITY,
             camera_rotation: DEFAULT_CAMERA_ROTATION,
+            audio_mic_enabled: false,
+            audio_speaker_enabled: false,
+            notify_chime_enabled: true,
+            audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             battery_percent: None,
             last_command: None,
             last_command_at: None,

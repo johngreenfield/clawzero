@@ -4,7 +4,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::CapabilityConfig;
+use crate::config::{CapabilityConfig, ClawZeroConfig};
 use crate::identity::SignedDeviceChallenge;
 
 /// Canonical OpenClaw Gateway client ID for a standalone node daemon
@@ -19,6 +19,9 @@ pub const GATEWAY_ROLE_NODE: &str = "node";
 
 /// Safe maximum payload size for `node.invoke.result` (below OpenClaw's 200 KiB limit).
 pub const MAX_NODE_INVOKE_RESULT_BYTES: usize = 180 * 1024;
+
+/// Maximum payload size for `audio.record` `node.invoke.result` (holds up to ~1 MiB WAV base64-encoded).
+pub const MAX_AUDIO_INVOKE_RESULT_BYTES: usize = 1536 * 1024;
 
 /// Top-level OpenClaw Gateway WS v4 frame union (`GatewayFrameSchema`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +254,26 @@ pub struct NodeInvokeResultParams {
 pub fn build_node_capabilities(
     cfg: &CapabilityConfig,
 ) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
+    build_node_capabilities_with_audio(cfg, false, false)
+}
+
+/// Build dynamic `caps`, `commands`, and `permissions` from the full persisted [`ClawZeroConfig`].
+pub fn build_node_capabilities_from_config(
+    cfg: &ClawZeroConfig,
+) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
+    build_node_capabilities_with_audio(
+        &cfg.capabilities,
+        cfg.audio_mic_enabled,
+        cfg.audio_speaker_enabled,
+    )
+}
+
+/// Build dynamic `caps`, `commands`, and `permissions` including opt-in audio capabilities.
+pub fn build_node_capabilities_with_audio(
+    cfg: &CapabilityConfig,
+    audio_mic_enabled: bool,
+    audio_speaker_enabled: bool,
+) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
     let mut caps = Vec::new();
     let mut commands = Vec::new();
     let mut permissions = BTreeMap::new();
@@ -273,6 +296,17 @@ pub fn build_node_capabilities(
     } else {
         permissions.insert("camera".to_string(), false);
     }
+
+    if audio_mic_enabled || audio_speaker_enabled {
+        caps.push("audio".to_string());
+    }
+    if audio_mic_enabled {
+        commands.push("audio.record".to_string());
+    }
+    if audio_speaker_enabled {
+        commands.push("audio.play".to_string());
+    }
+    permissions.insert("microphone".to_string(), audio_mic_enabled);
 
     (caps, commands, permissions)
 }
@@ -383,6 +417,43 @@ mod tests {
             ]
         );
         assert_eq!(perms.get("camera"), Some(&true));
+    }
+
+    #[test]
+    fn audio_capability_advertisement_matrix_matches_mic_and_speaker_flags() {
+        let base = CapabilityConfig {
+            telemetry_enabled: true,
+            camera_enabled: false,
+        };
+
+        // Neither enabled
+        let (caps, cmds, perms) = build_node_capabilities_with_audio(&base, false, false);
+        assert!(!caps.iter().any(|c| c == "audio"));
+        assert!(!cmds
+            .iter()
+            .any(|c| c == "audio.record" || c == "audio.play"));
+        assert_eq!(perms.get("microphone"), Some(&false));
+
+        // Mic only
+        let (caps, cmds, perms) = build_node_capabilities_with_audio(&base, true, false);
+        assert!(caps.iter().any(|c| c == "audio"));
+        assert!(cmds.iter().any(|c| c == "audio.record"));
+        assert!(!cmds.iter().any(|c| c == "audio.play"));
+        assert_eq!(perms.get("microphone"), Some(&true));
+
+        // Speaker only
+        let (caps, cmds, perms) = build_node_capabilities_with_audio(&base, false, true);
+        assert!(caps.iter().any(|c| c == "audio"));
+        assert!(!cmds.iter().any(|c| c == "audio.record"));
+        assert!(cmds.iter().any(|c| c == "audio.play"));
+        assert_eq!(perms.get("microphone"), Some(&false));
+
+        // Both enabled
+        let (caps, cmds, perms) = build_node_capabilities_with_audio(&base, true, true);
+        assert!(caps.iter().any(|c| c == "audio"));
+        assert!(cmds.iter().any(|c| c == "audio.record"));
+        assert!(cmds.iter().any(|c| c == "audio.play"));
+        assert_eq!(perms.get("microphone"), Some(&true));
     }
 
     #[test]

@@ -146,6 +146,9 @@ pub const CAPS_MENU_ITEMS: &[&str] = &[
     "Cam Res",
     "Cam Qual",
     "Cam Rot",
+    "Mic (audio.record)",
+    "Spkr (audio.play)",
+    "Notify Chime",
 ];
 
 const MAX_URL_INPUT_LEN: usize = 128;
@@ -539,6 +542,21 @@ impl AppState {
                     .as_ref()
                     .map(|s| s.camera_rotation)
                     .unwrap_or(DEFAULT_CAMERA_ROTATION);
+                let current_mic = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.audio_mic_enabled)
+                    .unwrap_or(false);
+                let current_spkr = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.audio_speaker_enabled)
+                    .unwrap_or(false);
+                let current_chime = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.notify_chime_enabled)
+                    .unwrap_or(true);
                 match self.caps_index {
                     0 => UiAction::SetCapability {
                         capability: Capability::Telemetry,
@@ -581,6 +599,18 @@ impl AppState {
                             rotation: Some(next),
                         }
                     }
+                    5 => UiAction::SetCapability {
+                        capability: Capability::Mic,
+                        enabled: !current_mic,
+                    },
+                    6 => UiAction::SetCapability {
+                        capability: Capability::Speaker,
+                        enabled: !current_spkr,
+                    },
+                    7 => UiAction::SetCapability {
+                        capability: Capability::Chime,
+                        enabled: !current_chime,
+                    },
                     _ => UiAction::None,
                 }
             }
@@ -1033,6 +1063,40 @@ mod tests {
                 resolution: None,
                 quality: None,
                 rotation: Some(180),
+            }
+        );
+
+        // Move down to rows 5 (Mic), 6 (Spkr), 7 (Notify Chime): scrolls down to caps_scroll == 4
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 5);
+        assert_eq!(app.caps_scroll, 2);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCapability {
+                capability: Capability::Mic,
+                enabled: true,
+            }
+        );
+
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 6);
+        assert_eq!(app.caps_scroll, 3);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCapability {
+                capability: Capability::Speaker,
+                enabled: true,
+            }
+        );
+
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 7);
+        assert_eq!(app.caps_scroll, 4);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCapability {
+                capability: Capability::Chime,
+                enabled: false,
             }
         );
 

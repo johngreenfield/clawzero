@@ -117,6 +117,26 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert_eq!(cam_updated.camera_quality, 90);
     assert_eq!(cam_updated.camera_rotation, 0);
 
+    // 3c. Audio toggles (mic, speaker, chime) persist across restarts
+    let audio_st = client
+        .set_capability(Capability::Mic, true)
+        .await
+        .expect("enable mic");
+    assert!(audio_st.audio_mic_enabled);
+    assert!(!audio_st.audio_speaker_enabled);
+
+    let audio_st = client
+        .set_capability(Capability::Speaker, true)
+        .await
+        .expect("enable speaker");
+    assert!(audio_st.audio_speaker_enabled);
+
+    let audio_st = client
+        .set_capability(Capability::Chime, false)
+        .await
+        .expect("disable chime");
+    assert!(!audio_st.notify_chime_enabled);
+
     // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect works
     let rejected = client
         .start_pairing(
@@ -176,6 +196,9 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert_eq!(reloaded.camera_resolution, CameraResolution::Fhd1920x1080);
     assert_eq!(reloaded.camera_quality, 90);
     assert_eq!(reloaded.camera_rotation, 0);
+    assert!(reloaded.audio_mic_enabled);
+    assert!(reloaded.audio_speaker_enabled);
+    assert!(!reloaded.notify_chime_enabled);
     assert_eq!(
         reloaded.gateway_url.as_deref(),
         Some("wss://gateway.example.ts.net")
