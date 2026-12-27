@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use clawzero_common::config::CameraResolution;
 use clawzero_common::ipc::{
     Capability, ConnectionState, IpcEndpoint, IpcResponse, NotificationDelivery,
     NotificationPriority,
@@ -96,6 +97,26 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert!(updated.capabilities.camera_enabled);
     assert!(!updated.capabilities.telemetry_enabled);
 
+    // 3b. set_camera_settings persists resolution, quality, rotation and rejects invalid values
+    assert!(client
+        .set_camera_settings(None, None, Some(90))
+        .await
+        .is_err());
+    assert!(client
+        .set_camera_settings(None, Some(5), None)
+        .await
+        .is_err());
+    let cam_updated = client
+        .set_camera_settings(Some(CameraResolution::Fhd1920x1080), Some(90), Some(0))
+        .await
+        .expect("update camera settings");
+    assert_eq!(
+        cam_updated.camera_resolution,
+        CameraResolution::Fhd1920x1080
+    );
+    assert_eq!(cam_updated.camera_quality, 90);
+    assert_eq!(cam_updated.camera_rotation, 0);
+
     // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect works
     let rejected = client
         .start_pairing(
@@ -152,6 +173,9 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     );
     assert!(reloaded.capabilities.camera_enabled);
     assert!(!reloaded.capabilities.telemetry_enabled);
+    assert_eq!(reloaded.camera_resolution, CameraResolution::Fhd1920x1080);
+    assert_eq!(reloaded.camera_quality, 90);
+    assert_eq!(reloaded.camera_rotation, 0);
     assert_eq!(
         reloaded.gateway_url.as_deref(),
         Some("wss://gateway.example.ts.net")

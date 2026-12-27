@@ -541,6 +541,19 @@ pub async fn run_device(client: IpcClient) {
                             Err(err) => app.set_toast(format!("Toggle failed: {err}")),
                         }
                     }
+                    UiAction::SetCameraSettings {
+                        resolution,
+                        quality,
+                        rotation,
+                    } => {
+                        match action_client
+                            .set_camera_settings(resolution, quality, rotation)
+                            .await
+                        {
+                            Ok(status) => app.apply_status(status),
+                            Err(err) => app.set_toast(format!("Camera setting failed: {err}")),
+                        }
+                    }
                     UiAction::RefreshNotifications => {
                         if let Ok(list) = action_client.list_notifications().await {
                             app.apply_notifications(list);

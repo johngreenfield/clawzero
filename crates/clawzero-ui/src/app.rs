@@ -1,7 +1,14 @@
+use clawzero_common::config::{
+    next_camera_quality_preset, next_camera_rotation_preset, CameraResolution,
+    DEFAULT_CAMERA_QUALITY, DEFAULT_CAMERA_ROTATION,
+};
 use clawzero_common::ipc::{Capability, DiscoveredGateway, NodeStatus, NotificationEntry};
 use clawzero_common::transport::{
     decode_pairing_setup_code, validate_gateway_url, PairingSetupPayload,
 };
+
+/// Number of capability/setting rows visible at once in the scrollable 3:Caps view.
+pub const CAPS_VISIBLE_ROWS: usize = 4;
 
 /// Number of notification rows visible at once in the 4:Msgs list view.
 pub const MSGS_VISIBLE_ROWS: usize = 5;
@@ -78,6 +85,11 @@ pub enum UiAction {
         capability: Capability,
         enabled: bool,
     },
+    SetCameraSettings {
+        resolution: Option<CameraResolution>,
+        quality: Option<u8>,
+        rotation: Option<u16>,
+    },
     RefreshNotifications,
     MarkNotificationRead {
         id: u64,
@@ -127,8 +139,14 @@ pub const CONNECT_MENU_ITEMS: &[&str] = &[
     "Disconnect / Unpair",
 ];
 
-/// Capabilities screen toggle items.
-pub const CAPS_MENU_ITEMS: &[&str] = &["Telemetry (info/status)", "Camera (camera.snap)"];
+/// Capabilities & settings screen rows (scrollable).
+pub const CAPS_MENU_ITEMS: &[&str] = &[
+    "Telemetry (info/status)",
+    "Camera (camera.snap)",
+    "Cam Res",
+    "Cam Qual",
+    "Cam Rot",
+];
 
 const MAX_URL_INPUT_LEN: usize = 128;
 const MAX_QR_PASTE_LEN: usize = 1024;
@@ -143,6 +161,7 @@ pub struct AppState {
     pub daemon_error: Option<String>,
     pub connect_index: usize,
     pub caps_index: usize,
+    pub caps_scroll: usize,
     pub notifications: Vec<NotificationEntry>,
     pub msgs_index: usize,
     pub msgs_scroll: usize,
@@ -167,6 +186,7 @@ impl AppState {
             daemon_error: None,
             connect_index: 0,
             caps_index: 0,
+            caps_scroll: 0,
             notifications: Vec::new(),
             msgs_index: 0,
             msgs_scroll: 0,
@@ -218,6 +238,14 @@ impl AppState {
             .as_ref()
             .map(|s| s.unread_notifications)
             .unwrap_or_else(|| self.notifications.iter().filter(|n| !n.read).count())
+    }
+
+    fn sync_caps_scroll(&mut self) {
+        if self.caps_index < self.caps_scroll {
+            self.caps_scroll = self.caps_index;
+        } else if self.caps_index >= self.caps_scroll + CAPS_VISIBLE_ROWS {
+            self.caps_scroll = self.caps_index + 1 - CAPS_VISIBLE_ROWS;
+        }
     }
 
     fn sync_msgs_scroll(&mut self) {
@@ -399,6 +427,7 @@ impl AppState {
                         } else {
                             self.caps_index - 1
                         };
+                        self.sync_caps_scroll();
                     }
                     Screen::Messages if !self.notifications.is_empty() => {
                         self.msgs_index = if self.msgs_index == 0 {
@@ -419,6 +448,7 @@ impl AppState {
                     }
                     Screen::Capabilities => {
                         self.caps_index = (self.caps_index + 1) % CAPS_MENU_ITEMS.len();
+                        self.sync_caps_scroll();
                     }
                     Screen::Messages if !self.notifications.is_empty() => {
                         self.msgs_index = (self.msgs_index + 1) % self.notifications.len();
@@ -494,6 +524,21 @@ impl AppState {
                     .as_ref()
                     .map(|s| s.capabilities.clone())
                     .unwrap_or_default();
+                let current_res = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.camera_resolution)
+                    .unwrap_or_default();
+                let current_qual = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.camera_quality)
+                    .unwrap_or(DEFAULT_CAMERA_QUALITY);
+                let current_rot = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.camera_rotation)
+                    .unwrap_or(DEFAULT_CAMERA_ROTATION);
                 match self.caps_index {
                     0 => UiAction::SetCapability {
                         capability: Capability::Telemetry,
@@ -503,6 +548,39 @@ impl AppState {
                         capability: Capability::Camera,
                         enabled: !current_caps.camera_enabled,
                     },
+                    2 => {
+                        let next = current_res.next_preset();
+                        if let Some(ref mut st) = self.status {
+                            st.camera_resolution = next;
+                        }
+                        UiAction::SetCameraSettings {
+                            resolution: Some(next),
+                            quality: None,
+                            rotation: None,
+                        }
+                    }
+                    3 => {
+                        let next = next_camera_quality_preset(current_qual);
+                        if let Some(ref mut st) = self.status {
+                            st.camera_quality = next;
+                        }
+                        UiAction::SetCameraSettings {
+                            resolution: None,
+                            quality: Some(next),
+                            rotation: None,
+                        }
+                    }
+                    4 => {
+                        let next = next_camera_rotation_preset(current_rot);
+                        if let Some(ref mut st) = self.status {
+                            st.camera_rotation = next;
+                        }
+                        UiAction::SetCameraSettings {
+                            resolution: None,
+                            quality: None,
+                            rotation: Some(next),
+                        }
+                    }
                     _ => UiAction::None,
                 }
             }
@@ -886,6 +964,82 @@ mod tests {
     fn wrap_text_preserves_newlines_and_breaks_long_words() {
         let lines = wrap_text("Hello world\nSuperlongtoken12345", 10);
         assert_eq!(lines, vec!["Hello", "world", "Superlongt", "oken12345"]);
+    }
+
+    #[test]
+    fn caps_screen_scrolls_and_cycles_camera_settings() {
+        let mut app = AppState::new();
+        app.apply_status(NodeStatus::default());
+        app.screen = Screen::Capabilities;
+        assert_eq!(app.caps_index, 0);
+        assert_eq!(app.caps_scroll, 0);
+
+        // Move down to row 2 (Cam Res): cycles 1280x720 -> 1920x1080 -> 640x480
+        app.handle_event(UiEvent::Char('x'));
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 2);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCameraSettings {
+                resolution: Some(CameraResolution::Fhd1920x1080),
+                quality: None,
+                rotation: None,
+            }
+        );
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCameraSettings {
+                resolution: Some(CameraResolution::Vga640x480),
+                quality: None,
+                rotation: None,
+            }
+        );
+
+        // Move down to row 3 (Cam Qual): cycles 75 -> 90 -> 60
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 3);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCameraSettings {
+                resolution: None,
+                quality: Some(90),
+                rotation: None,
+            }
+        );
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCameraSettings {
+                resolution: None,
+                quality: Some(60),
+                rotation: None,
+            }
+        );
+
+        // Move down to row 4 (Cam Rot): scrolls window down (caps_scroll == 1) & toggles 180 -> 0 -> 180
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 4);
+        assert_eq!(app.caps_scroll, 1);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCameraSettings {
+                resolution: None,
+                quality: None,
+                rotation: Some(0),
+            }
+        );
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCameraSettings {
+                resolution: None,
+                quality: None,
+                rotation: Some(180),
+            }
+        );
+
+        // Wrap back to top: caps_index == 0, caps_scroll == 0
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 0);
+        assert_eq!(app.caps_scroll, 0);
     }
 
     #[test]

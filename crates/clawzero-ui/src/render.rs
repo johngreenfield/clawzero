@@ -14,8 +14,8 @@ use embedded_graphics::{
 };
 
 use crate::app::{
-    wrap_text, AppState, ConnectModal, Screen, CAPS_MENU_ITEMS, CONNECT_MENU_ITEMS,
-    DETAIL_BODY_MAX_COLS, DETAIL_BODY_VISIBLE_LINES, MSGS_VISIBLE_ROWS,
+    wrap_text, AppState, ConnectModal, Screen, CAPS_MENU_ITEMS, CAPS_VISIBLE_ROWS,
+    CONNECT_MENU_ITEMS, DETAIL_BODY_MAX_COLS, DETAIL_BODY_VISIBLE_LINES, MSGS_VISIBLE_ROWS,
 };
 use crate::surface::Canvas;
 
@@ -314,25 +314,56 @@ fn draw_connect_screen(state: &AppState, canvas: &mut Canvas) {
 
 fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
     let title_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    let note_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
     let _ = Text::with_baseline(
-        "Opt-In Capabilities",
-        Point::new(8, 24),
+        "Capabilities & Settings",
+        Point::new(8, 22),
         title_style,
         Baseline::Top,
     )
     .draw(canvas);
+
+    let total = CAPS_MENU_ITEMS.len();
+    if total > CAPS_VISIBLE_ROWS {
+        let up_ind = if state.caps_scroll > 0 { "^" } else { " " };
+        let dn_ind = if state.caps_scroll + CAPS_VISIBLE_ROWS < total {
+            "v"
+        } else {
+            " "
+        };
+        let scroll_txt = format!("{}/{total} {up_ind}{dn_ind}", state.caps_index + 1);
+        let x = (DISPLAY_WIDTH as i32) - 8 - (scroll_txt.len() as i32) * 5;
+        let _ = Text::with_baseline(&scroll_txt, Point::new(x, 24), note_style, Baseline::Top)
+            .draw(canvas);
+    }
 
     let caps = state
         .status
         .as_ref()
         .map(|s| s.capabilities.clone())
         .unwrap_or_default();
-    let flags = [caps.telemetry_enabled, caps.camera_enabled];
+    let cam_res = state
+        .status
+        .as_ref()
+        .map(|s| s.camera_resolution)
+        .unwrap_or_default();
+    let cam_qual = state
+        .status
+        .as_ref()
+        .map(|s| s.camera_quality)
+        .unwrap_or(clawzero_common::config::DEFAULT_CAMERA_QUALITY);
+    let cam_rot = state
+        .status
+        .as_ref()
+        .map(|s| s.camera_rotation)
+        .unwrap_or(clawzero_common::config::DEFAULT_CAMERA_ROTATION);
 
-    let mut y = 44;
-    for (idx, item) in CAPS_MENU_ITEMS.iter().enumerate() {
+    let start = state.caps_scroll;
+    let end = (start + CAPS_VISIBLE_ROWS).min(total);
+    for (row_idx, idx) in (start..end).enumerate() {
+        let item = CAPS_MENU_ITEMS[idx];
+        let y = 39 + (row_idx as i32) * 22;
         let selected = idx == state.caps_index;
-        let enabled = flags[idx];
         if selected {
             let _ = Rectangle::new(Point::new(6, y - 3), Size::new(DISPLAY_WIDTH - 12, 18))
                 .into_styled(PrimitiveStyle::with_fill(SEL_BG))
@@ -351,25 +382,52 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
         )
         .draw(canvas);
 
-        let badge = if enabled { "[ ON]" } else { "[OFF]" };
-        let badge_style =
-            MonoTextStyle::new(&FONT_6X10, if enabled { BADGE_ONLINE } else { TEXT_MUTED });
-        let _ =
-            Text::with_baseline(badge, Point::new(274, y), badge_style, Baseline::Top).draw(canvas);
-        y += 24;
+        let (val_text, val_color) = match idx {
+            0 => (
+                if caps.telemetry_enabled {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if caps.telemetry_enabled {
+                    BADGE_ONLINE
+                } else {
+                    TEXT_MUTED
+                },
+            ),
+            1 => (
+                if caps.camera_enabled {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if caps.camera_enabled {
+                    BADGE_ONLINE
+                } else {
+                    TEXT_MUTED
+                },
+            ),
+            2 => (cam_res.as_str().to_string(), ACCENT_CYAN),
+            3 => (format!("{cam_qual}"), ACCENT_CYAN),
+            4 => (format!("{cam_rot} deg"), ACCENT_CYAN),
+            _ => (String::new(), TEXT_MUTED),
+        };
+        let val_x = (DISPLAY_WIDTH as i32) - 10 - (val_text.len() as i32) * 6;
+        let val_style = MonoTextStyle::new(&FONT_6X10, val_color);
+        let _ = Text::with_baseline(&val_text, Point::new(val_x, y), val_style, Baseline::Top)
+            .draw(canvas);
     }
 
-    let note_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
     let _ = Text::with_baseline(
         "Note: Linux nodes require gateway.nodes.commands.allow",
-        Point::new(8, 114),
+        Point::new(8, 132),
         note_style,
         Baseline::Top,
     )
     .draw(canvas);
     let _ = Text::with_baseline(
         "on the OpenClaw Gateway to invoke these commands.",
-        Point::new(8, 126),
+        Point::new(8, 143),
         note_style,
         Baseline::Top,
     )

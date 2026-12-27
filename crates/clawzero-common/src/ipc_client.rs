@@ -3,6 +3,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
+use crate::config::CameraResolution;
 use crate::error::ClawZeroError;
 use crate::ipc::{
     Capability, DiscoveredGateway, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
@@ -120,6 +121,31 @@ impl IpcClient {
             }
             other => Err(ClawZeroError::Ipc(format!(
                 "unexpected response to set_capability: {other:?}"
+            ))),
+        }
+    }
+
+    /// Update persisted camera settings (resolution, JPEG quality, rotation) without reconnecting.
+    pub async fn set_camera_settings(
+        &self,
+        resolution: Option<CameraResolution>,
+        quality: Option<u8>,
+        rotation: Option<u16>,
+    ) -> Result<NodeStatus, ClawZeroError> {
+        match self
+            .request(&IpcRequest::SetCameraSettings {
+                resolution,
+                quality,
+                rotation,
+            })
+            .await?
+        {
+            IpcResponse::Status(status) => Ok(status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to set_camera_settings: {other:?}"
             ))),
         }
     }

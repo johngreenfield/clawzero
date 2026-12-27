@@ -90,6 +90,9 @@ impl DaemonState {
             status_message: self.status_message.clone(),
             gateway_url: self.saved_gateway_url(),
             capabilities: self.config.capabilities.clone(),
+            camera_resolution: self.config.camera_resolution,
+            camera_quality: self.config.camera_quality,
+            camera_rotation: self.config.effective_camera_rotation(),
             battery_percent: telemetry::read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
@@ -199,6 +202,50 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             if guard.config.capabilities != prev {
                 guard.send_gateway_cmd(GatewayCommand::Reconnect);
             }
+            IpcResponse::Status(guard.status_snapshot())
+        }
+        IpcRequest::SetCameraSettings {
+            resolution,
+            quality,
+            rotation,
+        } => {
+            if let Some(q) = quality {
+                if !(10..=95).contains(&q) {
+                    return IpcResponse::Error {
+                        code: "invalid_camera_quality".to_string(),
+                        message: format!("camera_quality must be in 10..=95 (got {q})"),
+                    };
+                }
+            }
+            if let Some(rot) = rotation {
+                if rot != 0 && rot != 180 {
+                    return IpcResponse::Error {
+                        code: "invalid_camera_rotation".to_string(),
+                        message: format!("camera_rotation must be 0 or 180 (got {rot})"),
+                    };
+                }
+            }
+
+            let mut guard = state.lock().await;
+            let prev_cfg = guard.config.clone();
+            if let Some(res) = resolution {
+                guard.config.camera_resolution = res;
+            }
+            if let Some(q) = quality {
+                guard.config.camera_quality = q;
+            }
+            if let Some(rot) = rotation {
+                guard.config.camera_rotation = rot;
+                guard.config.hardware.camera_rotation = None;
+            }
+            if let Err(err) = guard.config.save_atomic(&guard.config_path) {
+                guard.config = prev_cfg;
+                return IpcResponse::Error {
+                    code: "config_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+            // Camera settings do not change advertised Gateway capabilities, so no reconnect is needed.
             IpcResponse::Status(guard.status_snapshot())
         }
         IpcRequest::StartPairing {

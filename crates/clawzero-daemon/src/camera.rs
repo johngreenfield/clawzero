@@ -2,6 +2,9 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use clawzero_common::config::{
+    CameraResolution, DEFAULT_CAMERA_QUALITY, DEFAULT_CAMERA_ROTATION as COMMON_CAMERA_ROTATION,
+};
 use serde::{Deserialize, Serialize};
 
 /// Environment variable overriding the camera CLI binary (`/usr/bin/rpicam-still` by default).
@@ -15,16 +18,31 @@ pub const CAMERA_ROTATION_ENV: &str = "CLAWZERO_CAMERA_ROTATION";
 pub const DEFAULT_CAMERA_BIN: &str = "/usr/bin/rpicam-still";
 
 /// Default IMX219 rotation on the Cardputer Zero (sensor is physically mounted 180° rotated).
-pub const DEFAULT_CAMERA_ROTATION: u16 = 180;
+pub const DEFAULT_CAMERA_ROTATION: u16 = COMMON_CAMERA_ROTATION;
 
-/// Default capture width (matches IMX219 native 640x480 4:3 sensor mode).
-pub const DEFAULT_CAPTURE_WIDTH: u32 = 640;
-
-/// Default JPEG quality (1..=100 scale, producing ~48 KB at 640x480 on IMX219).
-pub const DEFAULT_JPEG_QUALITY: u8 = 75;
+/// Default JPEG quality (1..=100 scale).
+pub const DEFAULT_JPEG_QUALITY: u8 = DEFAULT_CAMERA_QUALITY;
 
 /// Maximum raw JPEG size before base64 encoding (~176 KiB encoded, safely under 180 KiB / 200 KiB limit).
 pub const MAX_RAW_JPEG_BYTES: usize = 132 * 1024;
+
+/// Persisted default settings used by `camera.snap` when per-call overrides are omitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameraSnapDefaults {
+    pub resolution: CameraResolution,
+    pub quality: u8,
+    pub rotation: u16,
+}
+
+impl Default for CameraSnapDefaults {
+    fn default() -> Self {
+        Self {
+            resolution: CameraResolution::default(),
+            quality: DEFAULT_JPEG_QUALITY,
+            rotation: DEFAULT_CAMERA_ROTATION,
+        }
+    }
+}
 
 /// Incoming `camera.snap` request parameters (`paramsJSON`).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -52,9 +70,18 @@ pub struct ResolvedSnapOptions {
 }
 
 impl CameraSnapParams {
-    /// Parse optional `paramsJSON` and clamp to safe embedded limits.
+    /// Parse optional `paramsJSON` with default persisted settings.
     pub fn parse_and_resolve(
         params_json: Option<&str>,
+    ) -> Result<ResolvedSnapOptions, CameraError> {
+        Self::parse_and_resolve_with_defaults(params_json, CameraSnapDefaults::default())
+    }
+
+    /// Parse optional `paramsJSON`, falling back to `defaults` and strictly clamping
+    /// to safe 512 MB CM0 bounds (`160x120 ..= 1920x1080`, quality `10..=95`, delay `0..=5000`).
+    pub fn parse_and_resolve_with_defaults(
+        params_json: Option<&str>,
+        defaults: CameraSnapDefaults,
     ) -> Result<ResolvedSnapOptions, CameraError> {
         let parsed: Self = match params_json {
             Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).map_err(|e| {
@@ -72,20 +99,30 @@ impl CameraSnapParams {
             }
         }
 
-        let width = parsed
-            .max_width
-            .unwrap_or(DEFAULT_CAPTURE_WIDTH)
-            .clamp(160, 1280);
-        // Align width & 4:3 height to even pixel boundaries for YUV420 ISP streams.
-        let width = (width / 2) * 2;
-        let height = (((width * 3) / 4) / 2) * 2;
+        let (base_w, base_h) = defaults.resolution.dimensions();
+        let (width, height) = if let Some(req_max_w) = parsed.max_width {
+            let mut w = (req_max_w.clamp(160, 1920) / 2) * 2;
+            let mut h = ((((u64::from(w) * u64::from(base_h)) / u64::from(base_w)) as u32) / 2) * 2;
+            if h > 1080 {
+                h = 1080;
+                w = ((((1080u64 * u64::from(base_w)) / u64::from(base_h)) as u32).clamp(160, 1920)
+                    / 2)
+                    * 2;
+            }
+            if h < 120 {
+                h = 120;
+            }
+            (w, h)
+        } else {
+            (base_w, base_h)
+        };
 
         let quality = match parsed.quality {
             Some(q) if q.is_finite() && q > 0.0 && q <= 1.0 => {
                 (q * 100.0).round().clamp(10.0, 95.0) as u8
             }
             Some(q) if q.is_finite() && q > 1.0 => q.round().clamp(10.0, 95.0) as u8,
-            _ => DEFAULT_JPEG_QUALITY,
+            _ => defaults.quality.clamp(10, 95),
         };
 
         let delay_ms = parsed.delay_ms.unwrap_or(0).min(5_000);
@@ -96,6 +133,32 @@ impl CameraSnapParams {
             quality,
             delay_ms,
         })
+    }
+}
+
+/// Single camera descriptor returned in `camera.list` (`devices` array).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub position: String,
+    pub device_type: String,
+}
+
+/// Outgoing `camera.list` response payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraListPayload {
+    pub devices: Vec<CameraDeviceInfo>,
+}
+
+fn cardputer_imx219_device() -> CameraDeviceInfo {
+    CameraDeviceInfo {
+        id: "imx219-0".to_string(),
+        name: "IMX219 (Cardputer Zero)".to_string(),
+        position: "back".to_string(),
+        device_type: "wideAngle".to_string(),
     }
 }
 
@@ -259,12 +322,15 @@ pub async fn capture_camera_snap(
     params_json: Option<&str>,
     capture_timeout: Duration,
     bin_override: Option<&str>,
-    rotation_override: Option<u16>,
+    defaults: CameraSnapDefaults,
 ) -> Result<CameraSnapPayload, CameraError> {
-    let opts = CameraSnapParams::parse_and_resolve(params_json)?;
+    let opts = CameraSnapParams::parse_and_resolve_with_defaults(params_json, defaults)?;
     let env_rot = std::env::var(CAMERA_ROTATION_ENV).ok();
-    let rotation = resolve_camera_rotation(rotation_override, env_rot.as_deref())?;
-    let raw_jpeg = capture_raw_jpeg(opts, rotation, capture_timeout, bin_override).await?;
+    let rotation = resolve_camera_rotation(Some(defaults.rotation), env_rot.as_deref())?;
+    let effective_timeout = capture_timeout
+        .max(Duration::from_millis(opts.delay_ms.saturating_add(5_000)))
+        .min(Duration::from_secs(15));
+    let raw_jpeg = capture_raw_jpeg(opts, rotation, effective_timeout, bin_override).await?;
 
     if raw_jpeg.len() < 4 || raw_jpeg[0] != 0xFF || raw_jpeg[1] != 0xD8 {
         return Err(CameraError::Unavailable(
@@ -289,6 +355,72 @@ pub async fn capture_camera_snap(
         width,
         height,
     })
+}
+
+/// Enumerate available cameras in OpenClaw `camera.list` format with a short timeout and zero leaked children.
+pub async fn list_cameras(list_timeout: Duration, bin_override: Option<&str>) -> CameraListPayload {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Stdio;
+        use tokio::process::Command;
+        use tokio::time::timeout;
+
+        let bin = bin_override
+            .map(ToString::to_string)
+            .or_else(|| {
+                std::env::var(CAMERA_BIN_ENV)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| DEFAULT_CAMERA_BIN.to_string());
+
+        if bin.eq_ignore_ascii_case("mock") {
+            return CameraListPayload {
+                devices: vec![cardputer_imx219_device()],
+            };
+        }
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--list-cameras")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let Ok(Ok(output)) = timeout(list_timeout, cmd.output()).await else {
+            return CameraListPayload {
+                devices: Vec::new(),
+            };
+        };
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lower = combined.to_ascii_lowercase();
+        let has_camera = output.status.success()
+            && !lower.contains("no cameras available")
+            && (lower.contains("imx219")
+                || lower.contains("available cameras")
+                || combined.lines().any(|l| l.trim_start().starts_with("0 :")));
+
+        CameraListPayload {
+            devices: if has_camera {
+                vec![cardputer_imx219_device()]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (list_timeout, bin_override);
+        CameraListPayload {
+            devices: vec![cardputer_imx219_device()],
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -366,25 +498,49 @@ mod tests {
     #[test]
     fn resolves_snap_params_with_both_quality_scales_and_clamping() {
         let defaults = CameraSnapParams::parse_and_resolve(None).expect("defaults");
-        assert_eq!(defaults.width, 640);
-        assert_eq!(defaults.height, 480);
+        assert_eq!(defaults.width, 1280);
+        assert_eq!(defaults.height, 720);
         assert_eq!(defaults.quality, 75);
         assert_eq!(defaults.delay_ms, 0);
 
-        let float_q = CameraSnapParams::parse_and_resolve(Some(
-            r#"{"maxWidth":800,"quality":0.6,"delayMs":250}"#,
-        ))
+        let vga_defaults = CameraSnapDefaults {
+            resolution: CameraResolution::Vga640x480,
+            quality: 60,
+            rotation: 180,
+        };
+        let from_vga =
+            CameraSnapParams::parse_and_resolve_with_defaults(None, vga_defaults).expect("vga");
+        assert_eq!(from_vga.width, 640);
+        assert_eq!(from_vga.height, 480);
+        assert_eq!(from_vga.quality, 60);
+
+        let float_q = CameraSnapParams::parse_and_resolve_with_defaults(
+            Some(r#"{"maxWidth":800,"quality":0.6,"delayMs":250}"#),
+            vga_defaults,
+        )
         .expect("float quality");
         assert_eq!(float_q.width, 800);
         assert_eq!(float_q.height, 600);
         assert_eq!(float_q.quality, 60);
         assert_eq!(float_q.delay_ms, 250);
 
-        let int_q = CameraSnapParams::parse_and_resolve(Some(r#"{"maxWidth":4000,"quality":85}"#))
-            .expect("int quality");
-        assert_eq!(int_q.width, 1280);
-        assert_eq!(int_q.height, 960);
-        assert_eq!(int_q.quality, 85);
+        // Clamp high maxWidth / quality / delayMs safely to 1920x1080, 95, 5000ms
+        let clamped_hi = CameraSnapParams::parse_and_resolve(Some(
+            r#"{"maxWidth":4000,"quality":120,"delayMs":20000}"#,
+        ))
+        .expect("clamped hi");
+        assert_eq!(clamped_hi.width, 1920);
+        assert_eq!(clamped_hi.height, 1080);
+        assert_eq!(clamped_hi.quality, 95);
+        assert_eq!(clamped_hi.delay_ms, 5_000);
+
+        // Clamp low maxWidth / quality safely to 160x120+, 10
+        let clamped_lo =
+            CameraSnapParams::parse_and_resolve(Some(r#"{"maxWidth":50,"quality":0.01}"#))
+                .expect("clamped lo");
+        assert_eq!(clamped_lo.width, 160);
+        assert!(clamped_lo.height >= 120);
+        assert_eq!(clamped_lo.quality, 10);
 
         assert!(CameraSnapParams::parse_and_resolve(Some(r#"{"format":"png"}"#)).is_err());
     }
@@ -396,15 +552,30 @@ mod tests {
 
     #[tokio::test]
     async fn capture_camera_snap_returns_valid_base64_jpeg_payload() {
-        let payload = capture_camera_snap(None, Duration::from_secs(5), Some("mock"), None)
-            .await
-            .expect("mock capture");
+        let payload = capture_camera_snap(
+            None,
+            Duration::from_secs(5),
+            Some("mock"),
+            CameraSnapDefaults::default(),
+        )
+        .await
+        .expect("mock capture");
         assert_eq!(payload.format, "jpg");
         assert_eq!(payload.width, 1);
         assert_eq!(payload.height, 1);
         let decoded = STANDARD.decode(&payload.base64).expect("valid base64");
         assert_eq!(&decoded[..2], &[0xFF, 0xD8]);
         assert_eq!(&decoded[decoded.len() - 2..], &[0xFF, 0xD9]);
+    }
+
+    #[tokio::test]
+    async fn camera_list_reports_imx219_device_shape() {
+        let payload = list_cameras(Duration::from_secs(2), Some("mock")).await;
+        assert_eq!(payload.devices.len(), 1);
+        assert_eq!(payload.devices[0].id, "imx219-0");
+        assert_eq!(payload.devices[0].name, "IMX219 (Cardputer Zero)");
+        assert_eq!(payload.devices[0].position, "back");
+        assert_eq!(payload.devices[0].device_type, "wideAngle");
     }
 
     #[test]

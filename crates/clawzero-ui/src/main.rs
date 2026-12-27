@@ -5,6 +5,7 @@ mod qr;
 mod render;
 mod surface;
 
+use clawzero_common::config::CameraResolution;
 use clawzero_common::ipc::{Capability, IpcResponse};
 use clawzero_common::ipc_client::IpcClient;
 
@@ -146,6 +147,77 @@ async fn main() {
                     }
                 }
             }
+            "--set-camera-res" => {
+                let Some(val_arg) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --set-camera-res <640x480|1280x720|1920x1080>");
+                    std::process::exit(2);
+                };
+                let Some(res) = CameraResolution::parse_preset(val_arg) else {
+                    eprintln!(
+                        "Invalid camera resolution '{val_arg}' (expected 640x480, 1280x720, or 1920x1080)"
+                    );
+                    std::process::exit(2);
+                };
+                match client.set_camera_settings(Some(res), None, None).await {
+                    Ok(status) => {
+                        let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC set_camera_settings failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--set-camera-quality" => {
+                let Some(val_arg) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --set-camera-quality <60|75|90>");
+                    std::process::exit(2);
+                };
+                let quality = match val_arg.trim().parse::<u8>() {
+                    Ok(q @ (60 | 75 | 90)) => q,
+                    _ => {
+                        eprintln!("Invalid camera quality '{val_arg}' (expected 60, 75, or 90)");
+                        std::process::exit(2);
+                    }
+                };
+                match client.set_camera_settings(None, Some(quality), None).await {
+                    Ok(status) => {
+                        let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC set_camera_settings failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--set-camera-rotation" => {
+                let Some(val_arg) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --set-camera-rotation <0|180>");
+                    std::process::exit(2);
+                };
+                let rotation = match val_arg.trim().parse::<u16>() {
+                    Ok(r @ (0 | 180)) => r,
+                    _ => {
+                        eprintln!("Invalid camera rotation '{val_arg}' (expected 0 or 180)");
+                        std::process::exit(2);
+                    }
+                };
+                match client.set_camera_settings(None, None, Some(rotation)).await {
+                    Ok(status) => {
+                        let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC set_camera_settings failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--disconnect" => {
                 let forget = args.iter().any(|a| a == "--forget");
                 match client.disconnect(forget).await {
@@ -169,7 +241,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --pair, --set-capability, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
                 );
                 std::process::exit(2);
             }

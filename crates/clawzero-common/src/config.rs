@@ -16,17 +16,137 @@ fn default_true() -> bool {
     true
 }
 
+/// Default JPEG quality for `camera.snap` (10..=95; UI presets 60 / 75 / 90).
+pub const DEFAULT_CAMERA_QUALITY: u8 = 75;
+
+/// Default IMX219 sensor rotation on Cardputer Zero (`0` or `180`).
+pub const DEFAULT_CAMERA_ROTATION: u16 = 180;
+
+pub fn default_camera_quality() -> u8 {
+    DEFAULT_CAMERA_QUALITY
+}
+
+pub fn default_camera_rotation() -> u16 {
+    DEFAULT_CAMERA_ROTATION
+}
+
+/// Supported persisted resolution presets for `camera.snap`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraResolution {
+    #[serde(rename = "640x480")]
+    Vga640x480,
+    #[default]
+    #[serde(rename = "1280x720")]
+    Hd1280x720,
+    #[serde(rename = "1920x1080")]
+    Fhd1920x1080,
+}
+
+impl CameraResolution {
+    /// Return `(width, height)` in pixels for this preset.
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Vga640x480 => (640, 480),
+            Self::Hd1280x720 => (1280, 720),
+            Self::Fhd1920x1080 => (1920, 1080),
+        }
+    }
+
+    /// Canonical string representation (`640x480`, `1280x720`, `1920x1080`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vga640x480 => "640x480",
+            Self::Hd1280x720 => "1280x720",
+            Self::Fhd1920x1080 => "1920x1080",
+        }
+    }
+
+    /// Cycle to the next resolution preset in UI order.
+    pub fn next_preset(self) -> Self {
+        match self {
+            Self::Vga640x480 => Self::Hd1280x720,
+            Self::Hd1280x720 => Self::Fhd1920x1080,
+            Self::Fhd1920x1080 => Self::Vga640x480,
+        }
+    }
+
+    /// Parse a preset string (`640x480`, `1280x720`, `1920x1080`).
+    pub fn parse_preset(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "640x480" => Some(Self::Vga640x480),
+            "1280x720" => Some(Self::Hd1280x720),
+            "1920x1080" => Some(Self::Fhd1920x1080),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CameraResolution {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Cycle JPEG quality through the UI presets (`60 -> 75 -> 90 -> 60`).
+pub fn next_camera_quality_preset(current: u8) -> u8 {
+    match current {
+        ..=67 => 75,
+        68..=82 => 90,
+        _ => 60,
+    }
+}
+
+/// Toggle camera rotation between the two `rpicam-still`-supported orientations (`180 <-> 0`).
+pub fn next_camera_rotation_preset(current: u16) -> u16 {
+    if current == 0 {
+        180
+    } else {
+        0
+    }
+}
+
 /// Persistent user configuration for ClawZero.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClawZeroConfig {
     /// Configured OpenClaw Gateway WebSocket URL, if any.
     pub gateway_url: Option<String>,
     /// Opt-in hardware capabilities exposed to the OpenClaw Gateway.
     #[serde(default)]
     pub capabilities: CapabilityConfig,
+    /// Default `camera.snap` capture resolution preset.
+    #[serde(default)]
+    pub camera_resolution: CameraResolution,
+    /// Default `camera.snap` JPEG quality (`10..=95`; UI presets `60`, `75`, `90`).
+    #[serde(default = "default_camera_quality")]
+    pub camera_quality: u8,
+    /// Default `camera.snap` rotation in degrees (`0` or `180`).
+    #[serde(default = "default_camera_rotation")]
+    pub camera_rotation: u16,
     /// Optional explicit hardware device path overrides.
     #[serde(default)]
     pub hardware: HardwareOverrides,
+}
+
+impl Default for ClawZeroConfig {
+    fn default() -> Self {
+        Self {
+            gateway_url: None,
+            capabilities: CapabilityConfig::default(),
+            camera_resolution: CameraResolution::default(),
+            camera_quality: DEFAULT_CAMERA_QUALITY,
+            camera_rotation: DEFAULT_CAMERA_ROTATION,
+            hardware: HardwareOverrides::default(),
+        }
+    }
+}
+
+impl ClawZeroConfig {
+    /// Resolve effective camera rotation, honoring legacy `hardware.camera_rotation` if present.
+    pub fn effective_camera_rotation(&self) -> u16 {
+        self.hardware
+            .camera_rotation
+            .unwrap_or(self.camera_rotation)
+    }
 }
 
 /// Capability toggles advertised in the Gateway `connect` frame.
@@ -202,12 +322,41 @@ mod tests {
                 telemetry_enabled: false,
                 camera_enabled: true,
             },
+            camera_resolution: CameraResolution::Fhd1920x1080,
+            camera_quality: 90,
+            camera_rotation: 0,
             hardware: HardwareOverrides::default(),
         };
 
         let json = serde_json::to_string(&cfg).expect("serialize config");
         let parsed: ClawZeroConfig = serde_json::from_str(&json).expect("deserialize config");
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn deserializes_v0_1_1_config_without_camera_setting_fields() {
+        let legacy_json = r#"{
+            "gateway_url": "wss://openclaw.example.com",
+            "capabilities": {
+                "telemetry_enabled": true,
+                "camera_enabled": false
+            },
+            "hardware": {
+                "framebuffer_path": null,
+                "keyboard_evdev_path": null,
+                "power_supply_path": null
+            }
+        }"#;
+        let parsed: ClawZeroConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy v0.1.1 config");
+        assert_eq!(
+            parsed.gateway_url.as_deref(),
+            Some("wss://openclaw.example.com")
+        );
+        assert_eq!(parsed.camera_resolution, CameraResolution::Hd1280x720);
+        assert_eq!(parsed.camera_quality, 75);
+        assert_eq!(parsed.camera_rotation, 180);
+        assert_eq!(parsed.effective_camera_rotation(), 180);
     }
 
     #[test]
@@ -225,6 +374,9 @@ mod tests {
                 telemetry_enabled: true,
                 camera_enabled: true,
             },
+            camera_resolution: CameraResolution::Vga640x480,
+            camera_quality: 60,
+            camera_rotation: 180,
             hardware: HardwareOverrides::default(),
         };
 

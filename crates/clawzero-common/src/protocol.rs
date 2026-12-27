@@ -268,6 +268,7 @@ pub fn build_node_capabilities(
     if cfg.camera_enabled {
         caps.push("camera".to_string());
         commands.push("camera.snap".to_string());
+        commands.push("camera.list".to_string());
         permissions.insert("camera".to_string(), true);
     } else {
         permissions.insert("camera".to_string(), false);
@@ -377,7 +378,8 @@ mod tests {
                 "device.info",
                 "device.status",
                 "system.notify",
-                "camera.snap"
+                "camera.snap",
+                "camera.list"
             ]
         );
         assert_eq!(perms.get("camera"), Some(&true));

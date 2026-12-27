@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::CapabilityConfig;
+use crate::config::{
+    default_camera_quality, default_camera_rotation, CameraResolution, CapabilityConfig,
+    DEFAULT_CAMERA_QUALITY, DEFAULT_CAMERA_ROTATION,
+};
 
 /// Default Linux Unix domain socket path for `clawzero-daemon`.
 pub const DEFAULT_LINUX_IPC_SOCK: &str = "/run/clawzero/ipc.sock";
@@ -140,6 +143,12 @@ pub struct NodeStatus {
     pub status_message: Option<String>,
     pub gateway_url: Option<String>,
     pub capabilities: CapabilityConfig,
+    #[serde(default)]
+    pub camera_resolution: CameraResolution,
+    #[serde(default = "default_camera_quality")]
+    pub camera_quality: u8,
+    #[serde(default = "default_camera_rotation")]
+    pub camera_rotation: u16,
     pub battery_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_command: Option<String>,
@@ -159,6 +168,9 @@ impl Default for NodeStatus {
             status_message: None,
             gateway_url: None,
             capabilities: CapabilityConfig::default(),
+            camera_resolution: CameraResolution::default(),
+            camera_quality: DEFAULT_CAMERA_QUALITY,
+            camera_rotation: DEFAULT_CAMERA_ROTATION,
             battery_percent: None,
             last_command: None,
             last_command_at: None,
@@ -196,6 +208,14 @@ pub enum IpcRequest {
     SetCapability {
         capability: Capability,
         enabled: bool,
+    },
+    SetCameraSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolution: Option<CameraResolution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation: Option<u16>,
     },
     StartPairing {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +256,16 @@ impl std::fmt::Debug for IpcRequest {
                 .debug_struct("SetCapability")
                 .field("capability", capability)
                 .field("enabled", enabled)
+                .finish(),
+            Self::SetCameraSettings {
+                resolution,
+                quality,
+                rotation,
+            } => f
+                .debug_struct("SetCameraSettings")
+                .field("resolution", resolution)
+                .field("quality", quality)
+                .field("rotation", rotation)
                 .finish(),
             Self::StartPairing {
                 setup_code,
@@ -300,6 +330,11 @@ mod tests {
             IpcRequest::SetCapability {
                 capability: Capability::Camera,
                 enabled: true,
+            },
+            IpcRequest::SetCameraSettings {
+                resolution: Some(CameraResolution::Fhd1920x1080),
+                quality: Some(90),
+                rotation: Some(0),
             },
             IpcRequest::DiscoverGateways {
                 timeout_ms: Some(2500),

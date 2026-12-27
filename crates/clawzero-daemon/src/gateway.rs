@@ -27,7 +27,7 @@ use tokio::time::{interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
-use crate::camera::capture_camera_snap;
+use crate::camera::{capture_camera_snap, list_cameras, CameraSnapDefaults};
 use crate::notifications::{parse_and_sanitize_notify_params, SystemNotifyResult};
 use crate::telemetry::{collect_device_info, collect_device_status};
 use crate::DaemonState;
@@ -886,12 +886,22 @@ async fn dispatch_node_invoke(
     state: &Arc<Mutex<DaemonState>>,
     req: &NodeInvokeRequest,
 ) -> NodeInvokeResultParams {
-    let (caps, hardware): (CapabilityConfig, HardwareOverrides) = {
+    let (caps, hardware, camera_defaults): (
+        CapabilityConfig,
+        HardwareOverrides,
+        CameraSnapDefaults,
+    ) = {
         let mut guard = state.lock().await;
         guard.record_last_command(req.command.clone());
+        let cfg = guard.config();
         (
-            guard.config().capabilities.clone(),
-            guard.config().hardware.clone(),
+            cfg.capabilities.clone(),
+            cfg.hardware.clone(),
+            CameraSnapDefaults {
+                resolution: cfg.camera_resolution,
+                quality: cfg.camera_quality,
+                rotation: cfg.effective_camera_rotation(),
+            },
         )
     };
 
@@ -951,7 +961,7 @@ async fn dispatch_node_invoke(
                     req.params_json.as_deref(),
                     capture_timeout,
                     hardware.camera_bin.as_deref(),
-                    hardware.camera_rotation,
+                    camera_defaults,
                 )
                 .await
                 {
@@ -961,6 +971,20 @@ async fn dispatch_node_invoke(
                     }
                     Err(err) => make_err(err.code(), err.message().to_string()),
                 }
+            }
+        }
+        "camera.list" => {
+            if !caps.camera_enabled {
+                make_err(
+                    "CAPABILITY_DISABLED",
+                    "camera.list is disabled by user configuration".to_string(),
+                )
+            } else {
+                let list_timeout =
+                    Duration::from_millis(req.timeout_ms.unwrap_or(3_000).clamp(500, 5_000));
+                let payload = list_cameras(list_timeout, hardware.camera_bin.as_deref()).await;
+                let work = Ok(serde_json::to_string(&payload));
+                encode_bounded_invoke_result(req, work)
             }
         }
         "system.notify" => match parse_and_sanitize_notify_params(req.params_json.as_deref()) {
