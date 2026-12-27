@@ -1,14 +1,24 @@
-use clawzero_common::ipc::{Capability, DiscoveredGateway, NodeStatus};
+use clawzero_common::ipc::{Capability, DiscoveredGateway, NodeStatus, NotificationEntry};
 use clawzero_common::transport::{
     decode_pairing_setup_code, validate_gateway_url, PairingSetupPayload,
 };
 
-/// The 3 primary screens of the 320x170 ClawZero Launcher UI.
+/// Number of notification rows visible at once in the 4:Msgs list view.
+pub const MSGS_VISIBLE_ROWS: usize = 5;
+
+/// Number of body text lines visible at once in the 4:Msgs detail view (`FONT_5X8`).
+pub const DETAIL_BODY_VISIBLE_LINES: usize = 8;
+
+/// Maximum character columns per wrapped line in the 4:Msgs detail view (`FONT_5X8` on 304px).
+pub const DETAIL_BODY_MAX_COLS: usize = 58;
+
+/// The 4 primary screens of the 320x170 ClawZero Launcher UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Status,
     Connect,
     Capabilities,
+    Messages,
 }
 
 impl Screen {
@@ -16,15 +26,17 @@ impl Screen {
         match self {
             Self::Status => Self::Connect,
             Self::Connect => Self::Capabilities,
-            Self::Capabilities => Self::Status,
+            Self::Capabilities => Self::Messages,
+            Self::Messages => Self::Status,
         }
     }
 
     pub fn prev(self) -> Self {
         match self {
-            Self::Status => Self::Capabilities,
+            Self::Status => Self::Messages,
             Self::Connect => Self::Status,
             Self::Capabilities => Self::Connect,
+            Self::Messages => Self::Capabilities,
         }
     }
 }
@@ -66,6 +78,11 @@ pub enum UiAction {
         capability: Capability,
         enabled: bool,
     },
+    RefreshNotifications,
+    MarkNotificationRead {
+        id: u64,
+    },
+    ClearNotifications,
     Quit,
 }
 
@@ -126,6 +143,11 @@ pub struct AppState {
     pub daemon_error: Option<String>,
     pub connect_index: usize,
     pub caps_index: usize,
+    pub notifications: Vec<NotificationEntry>,
+    pub msgs_index: usize,
+    pub msgs_scroll: usize,
+    pub active_message_id: Option<u64>,
+    pub detail_scroll: usize,
     pub modal: ConnectModal,
     pub toast: Option<String>,
 }
@@ -145,6 +167,11 @@ impl AppState {
             daemon_error: None,
             connect_index: 0,
             caps_index: 0,
+            notifications: Vec::new(),
+            msgs_index: 0,
+            msgs_scroll: 0,
+            active_message_id: None,
+            detail_scroll: 0,
             modal: ConnectModal::None,
             toast: None,
         }
@@ -154,6 +181,59 @@ impl AppState {
         self.status = Some(status);
         self.daemon_reachable = true;
         self.daemon_error = None;
+    }
+
+    pub fn apply_notifications(&mut self, list: Vec<NotificationEntry>) {
+        let unread = list.iter().filter(|n| !n.read).count();
+        self.notifications = list;
+        if self.notifications.is_empty() {
+            self.msgs_index = 0;
+            self.msgs_scroll = 0;
+            self.active_message_id = None;
+            self.detail_scroll = 0;
+        } else {
+            if self.msgs_index >= self.notifications.len() {
+                self.msgs_index = self.notifications.len() - 1;
+            }
+            self.sync_msgs_scroll();
+            if let Some(id) = self.active_message_id {
+                if !self.notifications.iter().any(|n| n.id == id) {
+                    self.active_message_id = None;
+                    self.detail_scroll = 0;
+                }
+            }
+        }
+        if let Some(ref mut status) = self.status {
+            status.unread_notifications = unread;
+        }
+    }
+
+    pub fn active_message(&self) -> Option<&NotificationEntry> {
+        let id = self.active_message_id?;
+        self.notifications.iter().find(|n| n.id == id)
+    }
+
+    pub fn unread_notifications(&self) -> usize {
+        self.status
+            .as_ref()
+            .map(|s| s.unread_notifications)
+            .unwrap_or_else(|| self.notifications.iter().filter(|n| !n.read).count())
+    }
+
+    fn sync_msgs_scroll(&mut self) {
+        if self.msgs_index < self.msgs_scroll {
+            self.msgs_scroll = self.msgs_index;
+        } else if self.msgs_index >= self.msgs_scroll + MSGS_VISIBLE_ROWS {
+            self.msgs_scroll = self.msgs_index + 1 - MSGS_VISIBLE_ROWS;
+        }
+    }
+
+    fn max_detail_scroll(&self) -> usize {
+        let Some(entry) = self.active_message() else {
+            return 0;
+        };
+        let total = wrap_text(&entry.body, DETAIL_BODY_MAX_COLS).len();
+        total.saturating_sub(DETAIL_BODY_VISIBLE_LINES)
     }
 
     pub fn apply_daemon_error(&mut self, err: String) {
@@ -242,17 +322,47 @@ impl AppState {
             return self.handle_modal_event(ev);
         }
 
+        if self.screen == Screen::Messages && self.active_message_id.is_some() {
+            return match ev {
+                UiEvent::Back => {
+                    self.active_message_id = None;
+                    self.detail_scroll = 0;
+                    UiAction::None
+                }
+                UiEvent::Up => {
+                    self.detail_scroll = self.detail_scroll.saturating_sub(1);
+                    UiAction::None
+                }
+                UiEvent::Down => {
+                    let max_scroll = self.max_detail_scroll();
+                    if self.detail_scroll < max_scroll {
+                        self.detail_scroll += 1;
+                    }
+                    UiAction::None
+                }
+                _ => UiAction::None,
+            };
+        }
+
         match ev {
             UiEvent::Back => UiAction::Quit,
             UiEvent::TabNext => {
                 self.screen = self.screen.next();
                 self.toast = None;
-                UiAction::None
+                if self.screen == Screen::Messages {
+                    UiAction::RefreshNotifications
+                } else {
+                    UiAction::None
+                }
             }
             UiEvent::TabPrev => {
                 self.screen = self.screen.prev();
                 self.toast = None;
-                UiAction::None
+                if self.screen == Screen::Messages {
+                    UiAction::RefreshNotifications
+                } else {
+                    UiAction::None
+                }
             }
             UiEvent::Char('1') => {
                 self.screen = Screen::Status;
@@ -268,6 +378,11 @@ impl AppState {
                 self.screen = Screen::Capabilities;
                 self.toast = None;
                 UiAction::None
+            }
+            UiEvent::Char('4') => {
+                self.screen = Screen::Messages;
+                self.toast = None;
+                UiAction::RefreshNotifications
             }
             UiEvent::Up => {
                 match self.screen {
@@ -285,7 +400,15 @@ impl AppState {
                             self.caps_index - 1
                         };
                     }
-                    Screen::Status => {}
+                    Screen::Messages if !self.notifications.is_empty() => {
+                        self.msgs_index = if self.msgs_index == 0 {
+                            self.notifications.len() - 1
+                        } else {
+                            self.msgs_index - 1
+                        };
+                        self.sync_msgs_scroll();
+                    }
+                    Screen::Status | Screen::Messages => {}
                 }
                 UiAction::None
             }
@@ -297,12 +420,31 @@ impl AppState {
                     Screen::Capabilities => {
                         self.caps_index = (self.caps_index + 1) % CAPS_MENU_ITEMS.len();
                     }
-                    Screen::Status => {}
+                    Screen::Messages if !self.notifications.is_empty() => {
+                        self.msgs_index = (self.msgs_index + 1) % self.notifications.len();
+                        self.sync_msgs_scroll();
+                    }
+                    Screen::Status | Screen::Messages => {}
                 }
                 UiAction::None
             }
             UiEvent::Select => self.handle_select(),
-            UiEvent::Char(_) | UiEvent::Backspace => UiAction::None,
+            UiEvent::Backspace => {
+                if self.screen == Screen::Messages && !self.notifications.is_empty() {
+                    self.notifications.clear();
+                    self.msgs_index = 0;
+                    self.msgs_scroll = 0;
+                    self.active_message_id = None;
+                    self.detail_scroll = 0;
+                    if let Some(ref mut status) = self.status {
+                        status.unread_notifications = 0;
+                    }
+                    UiAction::ClearNotifications
+                } else {
+                    UiAction::None
+                }
+            }
+            UiEvent::Char(_) => UiAction::None,
         }
     }
 
@@ -363,6 +505,22 @@ impl AppState {
                     },
                     _ => UiAction::None,
                 }
+            }
+            Screen::Messages => {
+                let Some(entry) = self.notifications.get_mut(self.msgs_index) else {
+                    return UiAction::None;
+                };
+                let id = entry.id;
+                let was_unread = !entry.read;
+                entry.read = true;
+                self.active_message_id = Some(id);
+                self.detail_scroll = 0;
+                if was_unread {
+                    if let Some(ref mut status) = self.status {
+                        status.unread_notifications = status.unread_notifications.saturating_sub(1);
+                    }
+                }
+                UiAction::MarkNotificationRead { id }
             }
         }
     }
@@ -541,9 +699,81 @@ impl AppState {
     }
 }
 
+/// Word-wrap text into lines of at most `max_cols` Unicode scalar values, preserving explicit newlines.
+pub fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
+    let max_cols = max_cols.max(1);
+    let mut lines = Vec::new();
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        for word in raw_line.split_whitespace() {
+            let word_len = word.chars().count();
+            if current_len == 0 {
+                if word_len <= max_cols {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    let mut chunk = String::new();
+                    let mut chunk_len = 0usize;
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        chunk_len += 1;
+                        if chunk_len == max_cols {
+                            lines.push(std::mem::take(&mut chunk));
+                            chunk_len = 0;
+                        }
+                    }
+                    if chunk_len > 0 {
+                        current = chunk;
+                        current_len = chunk_len;
+                    }
+                }
+            } else if current_len + 1 + word_len <= max_cols {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                current_len = 0;
+                if word_len <= max_cols {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    let mut chunk = String::new();
+                    let mut chunk_len = 0usize;
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        chunk_len += 1;
+                        if chunk_len == max_cols {
+                            lines.push(std::mem::take(&mut chunk));
+                            chunk_len = 0;
+                        }
+                    }
+                    if chunk_len > 0 {
+                        current = chunk;
+                        current_len = chunk_len;
+                    }
+                }
+            }
+        }
+        if !current.is_empty() || lines.is_empty() {
+            lines.push(current);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clawzero_common::ipc::{NotificationDelivery, NotificationPriority};
     use clawzero_common::transport::encode_pairing_setup_code;
 
     #[test]
@@ -551,7 +781,7 @@ mod tests {
         let mut app = AppState::new();
         assert_eq!(app.screen, Screen::Status);
 
-        // Bare C = Right/TabNext, Z = Left/TabPrev
+        // Bare C = Right/TabNext, Z = Left/TabPrev across all 4 tabs
         assert_eq!(app.handle_event(UiEvent::Char('c')), UiAction::None);
         assert_eq!(app.screen, Screen::Connect);
 
@@ -567,6 +797,95 @@ mod tests {
 
         assert_eq!(app.handle_event(UiEvent::Char('3')), UiAction::None);
         assert_eq!(app.screen, Screen::Capabilities);
+
+        assert_eq!(
+            app.handle_event(UiEvent::Char('c')),
+            UiAction::RefreshNotifications
+        );
+        assert_eq!(app.screen, Screen::Messages);
+
+        assert_eq!(app.handle_event(UiEvent::Char('c')), UiAction::None);
+        assert_eq!(app.screen, Screen::Status);
+
+        assert_eq!(
+            app.handle_event(UiEvent::Char('4')),
+            UiAction::RefreshNotifications
+        );
+        assert_eq!(app.screen, Screen::Messages);
+    }
+
+    #[test]
+    fn messages_list_detail_scroll_read_clear_and_esc_work() {
+        let mut app = AppState::new();
+        let long_body = (1..=14)
+            .map(|i| format!("Line {i} of a multi-line notification body for scrolling."))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        app.apply_notifications(vec![
+            NotificationEntry {
+                id: 2,
+                title: "Alert".to_string(),
+                body: long_body,
+                priority: NotificationPriority::TimeSensitive,
+                delivery: NotificationDelivery::Overlay,
+                timestamp_secs: 1_700_000_020,
+                read: false,
+            },
+            NotificationEntry {
+                id: 1,
+                title: "Info".to_string(),
+                body: "Short body".to_string(),
+                priority: NotificationPriority::Passive,
+                delivery: NotificationDelivery::System,
+                timestamp_secs: 1_700_000_010,
+                read: false,
+            },
+        ]);
+        assert_eq!(app.unread_notifications(), 2);
+
+        // Jump to 4:Msgs
+        assert_eq!(
+            app.handle_event(UiEvent::Char('4')),
+            UiAction::RefreshNotifications
+        );
+        assert_eq!(app.screen, Screen::Messages);
+
+        // Open first message (id=2): marks read via IPC & enters detail view
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::MarkNotificationRead { id: 2 }
+        );
+        assert_eq!(app.active_message_id, Some(2));
+        assert_eq!(app.unread_notifications(), 1);
+
+        // Scroll body down and up with bare X/F
+        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.handle_event(UiEvent::Char('x')), UiAction::None);
+        assert_eq!(app.detail_scroll, 1);
+        assert_eq!(app.handle_event(UiEvent::Char('f')), UiAction::None);
+        assert_eq!(app.detail_scroll, 0);
+
+        // ESC in detail view returns to list (does NOT quit)
+        assert_eq!(app.handle_event(UiEvent::Back), UiAction::None);
+        assert_eq!(app.active_message_id, None);
+
+        // Backspace clears all notifications
+        assert_eq!(
+            app.handle_event(UiEvent::Backspace),
+            UiAction::ClearNotifications
+        );
+        assert!(app.notifications.is_empty());
+        assert_eq!(app.unread_notifications(), 0);
+
+        // ESC from list exits cleanly
+        assert_eq!(app.handle_event(UiEvent::Back), UiAction::Quit);
+    }
+
+    #[test]
+    fn wrap_text_preserves_newlines_and_breaks_long_words() {
+        let lines = wrap_text("Hello world\nSuperlongtoken12345", 10);
+        assert_eq!(lines, vec!["Hello", "world", "Superlongt", "oken12345"]);
     }
 
     #[test]

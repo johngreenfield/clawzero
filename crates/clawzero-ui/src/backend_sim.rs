@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "sim")]
-use clawzero_common::ipc::{DiscoveredGateway, IpcResponse, NodeStatus};
+use clawzero_common::ipc::{DiscoveredGateway, IpcResponse, NodeStatus, NotificationEntry};
 #[cfg(feature = "sim")]
 use clawzero_common::ipc_client::IpcClient;
 #[cfg(feature = "sim")]
@@ -67,14 +67,30 @@ pub async fn run_sim(client: IpcClient) {
 
     // Background 1s IPC status poller so rendering and keypresses never block.
     let (status_tx, mut status_rx) = mpsc::channel::<Result<NodeStatus, String>>(4);
+    let (notif_tx, mut notif_rx) = mpsc::channel::<Vec<NotificationEntry>>(4);
     let poll_client = client.clone().with_timeout(Duration::from_millis(500));
+    let poll_notif_tx = notif_tx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut last_unread: Option<usize> = None;
         loop {
             ticker.tick().await;
             let res = poll_client.status().await.map_err(|e| e.to_string());
+            let should_fetch_notifs = match &res {
+                Ok(st) => {
+                    let changed = last_unread != Some(st.unread_notifications);
+                    last_unread = Some(st.unread_notifications);
+                    changed
+                }
+                Err(_) => false,
+            };
             if status_tx.send(res).await.is_err() {
                 break;
+            }
+            if should_fetch_notifs {
+                if let Ok(list) = poll_client.list_notifications().await {
+                    let _ = poll_notif_tx.send(list).await;
+                }
             }
         }
     });
@@ -91,6 +107,9 @@ pub async fn run_sim(client: IpcClient) {
                 Ok(status) => app.apply_status(status),
                 Err(err) => app.apply_daemon_error(err),
             }
+        }
+        while let Ok(list) = notif_rx.try_recv() {
+            app.apply_notifications(list);
         }
         while let Ok(mdns_res) = mdns_rx.try_recv() {
             app.apply_mdns_results(mdns_res);
@@ -194,6 +213,20 @@ pub async fn run_sim(client: IpcClient) {
                     Ok(status) => app.apply_status(status),
                     Err(err) => app.set_toast(format!("Toggle failed: {err}")),
                 },
+                UiAction::RefreshNotifications => {
+                    if let Ok(list) = action_client.list_notifications().await {
+                        app.apply_notifications(list);
+                    }
+                }
+                UiAction::MarkNotificationRead { id } => {
+                    if let Ok(list) = action_client.mark_notification_read(id).await {
+                        app.apply_notifications(list);
+                    }
+                }
+                UiAction::ClearNotifications => match action_client.clear_notifications().await {
+                    Ok(list) => app.apply_notifications(list),
+                    Err(err) => app.set_toast(format!("Clear failed: {err}")),
+                },
             }
         }
 
@@ -214,7 +247,7 @@ fn map_minifb_key(key: Key) -> Option<UiEvent> {
         Key::Up => Some(UiEvent::Up),
         Key::Down => Some(UiEvent::Down),
         Key::Enter | Key::NumPadEnter => Some(UiEvent::Select),
-        Key::Backspace => Some(UiEvent::Backspace),
+        Key::Backspace | Key::Delete => Some(UiEvent::Backspace),
         Key::Escape => Some(UiEvent::Back),
         _ => None,
     }

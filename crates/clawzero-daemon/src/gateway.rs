@@ -28,6 +28,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
 use crate::camera::capture_camera_snap;
+use crate::notifications::{parse_and_sanitize_notify_params, SystemNotifyResult};
 use crate::telemetry::{collect_device_info, collect_device_status};
 use crate::DaemonState;
 
@@ -962,6 +963,24 @@ async fn dispatch_node_invoke(
                 }
             }
         }
+        "system.notify" => match parse_and_sanitize_notify_params(req.params_json.as_deref()) {
+            Ok(sanitized) => {
+                let entry = {
+                    let mut guard = state.lock().await;
+                    guard.push_notification(sanitized)
+                };
+                let result = SystemNotifyResult {
+                    ok: true,
+                    id: entry.id,
+                    delivered: true,
+                    priority: entry.priority,
+                    delivery: entry.delivery,
+                };
+                let work = Ok(serde_json::to_string(&result));
+                encode_bounded_invoke_result(req, work)
+            }
+            Err(msg) => make_err("INVALID_PARAMS", msg),
+        },
         other => make_err("NOT_IMPLEMENTED", format!("unsupported command '{other}'")),
     }
 }

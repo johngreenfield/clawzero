@@ -2,8 +2,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use clawzero_common::ipc::{Capability, ConnectionState, IpcEndpoint, IpcResponse};
+use clawzero_common::ipc::{
+    Capability, ConnectionState, IpcEndpoint, IpcResponse, NotificationDelivery,
+    NotificationPriority,
+};
 use clawzero_common::ipc_client::IpcClient;
+use clawzero_daemon::notifications::SanitizedNotification;
 use clawzero_daemon::{DaemonState, IpcServer};
 use tokio::sync::{watch, Mutex};
 
@@ -159,5 +163,74 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
         .expect("second server join")
         .expect("second clean shutdown");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn notifications_ipc_round_trip_and_event_hook() {
+    let dir = temp_test_dir("ipc-notifs");
+    let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
+    let endpoint_cfg = test_endpoint(&dir);
+
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path, credentials_path).expect("load state"),
+    ));
+    let mut notif_rx = state.lock().await.subscribe_notifications();
+
+    let server = IpcServer::bind(&endpoint_cfg, Arc::clone(&state))
+        .await
+        .expect("bind server");
+    let bound_ep = server.bound_endpoint();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let client = IpcClient::new(bound_ep);
+    assert!(client
+        .list_notifications()
+        .await
+        .expect("list empty")
+        .is_empty());
+
+    // Push a notification and verify the internal broadcast hook fires (CZ-12 audio chime hook).
+    let inserted = {
+        let mut guard = state.lock().await;
+        guard.push_notification(SanitizedNotification {
+            title: "Build Complete".to_string(),
+            body: "All checks passed.".to_string(),
+            priority: NotificationPriority::TimeSensitive,
+            delivery: NotificationDelivery::Overlay,
+        })
+    };
+    let hook_ev = notif_rx.try_recv().expect("broadcast notification event");
+    assert_eq!(hook_ev.id, inserted.id);
+    assert_eq!(hook_ev.priority, NotificationPriority::TimeSensitive);
+
+    let st = client.status().await.expect("status");
+    assert_eq!(st.unread_notifications, 1);
+
+    let list = client.list_notifications().await.expect("list 1");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].title, "Build Complete");
+    assert!(!list[0].read);
+
+    let after_read = client
+        .mark_notification_read(inserted.id)
+        .await
+        .expect("mark read");
+    assert!(after_read[0].read);
+    assert_eq!(
+        client.status().await.expect("status").unread_notifications,
+        0
+    );
+
+    let after_clear = client.clear_notifications().await.expect("clear");
+    assert!(after_clear.is_empty());
+
+    let _ = shutdown_tx.send(true);
+    server_task
+        .await
+        .expect("server join")
+        .expect("clean shutdown");
     let _ = std::fs::remove_dir_all(&dir);
 }

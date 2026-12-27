@@ -1,4 +1,6 @@
-use clawzero_common::ipc::{ConnectionState, DiscoveredGateway};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clawzero_common::ipc::{ConnectionState, DiscoveredGateway, NotificationPriority};
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
     mono_font::{
@@ -11,7 +13,10 @@ use embedded_graphics::{
     text::{Baseline, Text},
 };
 
-use crate::app::{AppState, ConnectModal, Screen, CAPS_MENU_ITEMS, CONNECT_MENU_ITEMS};
+use crate::app::{
+    wrap_text, AppState, ConnectModal, Screen, CAPS_MENU_ITEMS, CONNECT_MENU_ITEMS,
+    DETAIL_BODY_MAX_COLS, DETAIL_BODY_VISIBLE_LINES, MSGS_VISIBLE_ROWS,
+};
 use crate::surface::Canvas;
 
 // High-contrast dark palette tuned for the 320x170 ST7789V RGB565 panel.
@@ -41,6 +46,7 @@ pub fn render_app(state: &AppState, canvas: &mut Canvas) {
         Screen::Status => draw_status_screen(state, canvas),
         Screen::Connect => draw_connect_screen(state, canvas),
         Screen::Capabilities => draw_capabilities_screen(state, canvas),
+        Screen::Messages => draw_messages_screen(state, canvas),
     }
 
     draw_footer_bar(state, canvas);
@@ -57,21 +63,46 @@ fn draw_top_bar(state: &AppState, canvas: &mut Canvas) {
     .into_styled(PrimitiveStyle::with_stroke(BORDER_COLOR, 1))
     .draw(canvas);
 
+    // 4-tab layout sized to fit cleanly within 320px with zero overlap:
+    // 1:Stat [2..42], 2:Conn [43..83], 3:Caps [84..124], 4:Msgs* [125..171],
+    // Badge [178..226], Battery [268..316].
+    let unread = state.unread_notifications();
     let tabs = [
-        (Screen::Status, "1:Stat", 4),
-        (Screen::Connect, "2:Conn", 54),
-        (Screen::Capabilities, "3:Caps", 104),
+        (Screen::Status, "1:Stat", 4, 40u32),
+        (Screen::Connect, "2:Conn", 45, 40u32),
+        (Screen::Capabilities, "3:Caps", 86, 40u32),
+        (
+            Screen::Messages,
+            "4:Msgs",
+            127,
+            if unread > 0 { 46u32 } else { 40u32 },
+        ),
     ];
 
-    for (screen, label, x) in tabs {
+    for (screen, label, x, box_w) in tabs {
         let active = state.screen == screen;
         if active {
-            let _ = Rectangle::new(Point::new(x - 2, 2), Size::new(46, 14))
+            let _ = Rectangle::new(Point::new(x - 2, 2), Size::new(box_w, 14))
                 .into_styled(PrimitiveStyle::with_fill(SEL_BG))
                 .draw(canvas);
         }
         let style = MonoTextStyle::new(&FONT_6X10, if active { ACCENT_CYAN } else { TEXT_MUTED });
         let _ = Text::with_baseline(label, Point::new(x, 4), style, Baseline::Top).draw(canvas);
+        if screen == Screen::Messages && unread > 0 {
+            let badge_ch = if unread <= 9 {
+                unread.to_string()
+            } else {
+                "+".to_string()
+            };
+            let unread_style = MonoTextStyle::new(&FONT_6X10, BADGE_PAIRING);
+            let _ = Text::with_baseline(
+                &badge_ch,
+                Point::new(x + 36, 4),
+                unread_style,
+                Baseline::Top,
+            )
+            .draw(canvas);
+        }
     }
 
     // Connection badge
@@ -85,28 +116,28 @@ fn draw_top_bar(state: &AppState, canvas: &mut Canvas) {
         _ => ("OFFLINE", BADGE_OFFLINE),
     };
 
-    let badge_x = 166;
-    let badge_w = (badge_label.len() as u32) * 6 + 8;
+    let badge_x = 178;
+    let badge_w = (badge_label.len() as u32) * 6 + 6;
     let _ = Rectangle::new(Point::new(badge_x, 2), Size::new(badge_w, 14))
         .into_styled(PrimitiveStyle::with_fill(badge_color))
         .draw(canvas);
     let badge_style = MonoTextStyle::new(&FONT_6X10, Rgb565::BLACK);
     let _ = Text::with_baseline(
         badge_label,
-        Point::new(badge_x + 4, 4),
+        Point::new(badge_x + 3, 4),
         badge_style,
         Baseline::Top,
     )
     .draw(canvas);
 
-    // Battery percentage (right-aligned)
+    // Battery percentage (right-aligned: 8 chars * 6px = 48px -> 268..316)
     let bat_text = match state.status.as_ref().and_then(|s| s.battery_percent) {
         Some(pct) => format!("BAT {pct:>3}%"),
         None => "BAT  --%".to_string(),
     };
     let bat_style = MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY);
     let _ =
-        Text::with_baseline(&bat_text, Point::new(266, 4), bat_style, Baseline::Top).draw(canvas);
+        Text::with_baseline(&bat_text, Point::new(268, 4), bat_style, Baseline::Top).draw(canvas);
 }
 
 fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
@@ -753,6 +784,200 @@ fn draw_disconnect_modal(canvas: &mut Canvas, forget_selected: bool) {
     .draw(canvas);
 }
 
+fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
+    if let Some(entry) = state.active_message() {
+        draw_message_detail(entry, state.detail_scroll, canvas);
+        return;
+    }
+
+    let hdr_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    let small_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let unread = state.unread_notifications();
+    let header = if unread > 0 {
+        format!("Messages ({} / {unread} new)", state.notifications.len())
+    } else {
+        format!("Messages ({})", state.notifications.len())
+    };
+    let _ = Text::with_baseline(&header, Point::new(8, 22), hdr_style, Baseline::Top).draw(canvas);
+    if !state.notifications.is_empty() {
+        let _ = Text::with_baseline(
+            "[Del:Clear]",
+            Point::new(258, 24),
+            small_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    }
+
+    if state.notifications.is_empty() {
+        draw_alert_box(
+            canvas,
+            52,
+            BORDER_COLOR,
+            "No notifications yet",
+            "Gateway system.notify messages appear here.",
+        );
+        return;
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let start = state.msgs_scroll;
+    let end = (start + MSGS_VISIBLE_ROWS).min(state.notifications.len());
+    for (row_idx, idx) in (start..end).enumerate() {
+        let entry = &state.notifications[idx];
+        let y = 36 + (row_idx as i32) * 23;
+        let selected = idx == state.msgs_index;
+        if selected {
+            let _ = Rectangle::new(Point::new(6, y - 1), Size::new(DISPLAY_WIDTH - 12, 20))
+                .into_styled(PrimitiveStyle::with_fill(SEL_BG))
+                .draw(canvas);
+        }
+
+        // Unread marker (*)
+        if !entry.read {
+            let unread_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+            let _ = Text::with_baseline("*", Point::new(10, y + 4), unread_style, Baseline::Top)
+                .draw(canvas);
+        }
+
+        // Priority marker (! for timeSensitive, - for passive)
+        let (prio_ch, prio_color) = match entry.priority {
+            NotificationPriority::TimeSensitive => ("!", BADGE_OFFLINE),
+            NotificationPriority::Passive => ("-", TEXT_MUTED),
+            NotificationPriority::Active => (" ", TEXT_MUTED),
+        };
+        if prio_ch != " " {
+            let p_style = MonoTextStyle::new(&FONT_6X10, prio_color);
+            let _ = Text::with_baseline(prio_ch, Point::new(18, y + 4), p_style, Baseline::Top)
+                .draw(canvas);
+        }
+
+        // Title (truncated to fit before right-aligned age)
+        let title_color = if selected {
+            ACCENT_CYAN
+        } else if !entry.read {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        let title_style = MonoTextStyle::new(&FONT_6X10, title_color);
+        let _ = Text::with_baseline(
+            &truncate_str(&entry.title, 38),
+            Point::new(28, y + 4),
+            title_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+
+        // Compact age right-aligned
+        let age = format_age(now_secs, entry.timestamp_secs);
+        let age_x = (DISPLAY_WIDTH as i32) - 10 - (age.len() as i32) * 5;
+        let _ = Text::with_baseline(&age, Point::new(age_x, y + 6), small_style, Baseline::Top)
+            .draw(canvas);
+    }
+}
+
+fn draw_message_detail(
+    entry: &clawzero_common::ipc::NotificationEntry,
+    scroll: usize,
+    canvas: &mut Canvas,
+) {
+    let title_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+    let meta_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let body_style = MonoTextStyle::new(&FONT_5X8, TEXT_PRIMARY);
+
+    // Wrapped title (up to 2 lines, 50 cols at 6px = 300px)
+    let title_lines = wrap_text(&entry.title, 50);
+    let title_shown = title_lines.len().min(2);
+    for (i, line) in title_lines.iter().take(title_shown).enumerate() {
+        let _ = Text::with_baseline(
+            line,
+            Point::new(8, 22 + (i as i32) * 11),
+            title_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    }
+
+    let meta_y = 22 + (title_shown as i32) * 11 + 2;
+    let (prio_tag, prio_color) = match entry.priority {
+        NotificationPriority::TimeSensitive => ("[URGENT]", BADGE_OFFLINE),
+        NotificationPriority::Active => ("[ACTIVE]", BADGE_ONLINE),
+        NotificationPriority::Passive => ("[PASSIVE]", TEXT_MUTED),
+    };
+    let _ = Text::with_baseline(
+        prio_tag,
+        Point::new(8, meta_y),
+        MonoTextStyle::new(&FONT_5X8, prio_color),
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let utc_hms = format_utc_hms(entry.timestamp_secs);
+    let body_lines = wrap_text(&entry.body, DETAIL_BODY_MAX_COLS);
+    let total_lines = body_lines.len().max(1);
+    let clamped_scroll = scroll.min(total_lines.saturating_sub(DETAIL_BODY_VISIBLE_LINES));
+    let meta_right = format!("UTC {utc_hms}  {}/{}", clamped_scroll + 1, total_lines);
+    let _ = Text::with_baseline(
+        &meta_right,
+        Point::new(64, meta_y),
+        meta_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let div_y = meta_y + 11;
+    let _ = Line::new(
+        Point::new(8, div_y),
+        Point::new(DISPLAY_WIDTH as i32 - 9, div_y),
+    )
+    .into_styled(PrimitiveStyle::with_stroke(BORDER_COLOR, 1))
+    .draw(canvas);
+
+    let body_y = div_y + 4;
+    let max_body_rows = ((FOOTER_Y - body_y) / 10).max(1) as usize;
+    let visible_rows = max_body_rows.min(DETAIL_BODY_VISIBLE_LINES);
+    for (i, line) in body_lines
+        .iter()
+        .skip(clamped_scroll)
+        .take(visible_rows)
+        .enumerate()
+    {
+        let _ = Text::with_baseline(
+            line,
+            Point::new(8, body_y + (i as i32) * 10),
+            body_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    }
+}
+
+fn format_age(now_secs: u64, ts_secs: u64) -> String {
+    let diff = now_secs.saturating_sub(ts_secs);
+    if diff < 60 {
+        "now".to_string()
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h", diff / 3600)
+    } else {
+        format!("{}d", diff / 86_400)
+    }
+}
+
+fn format_utc_hms(ts_secs: u64) -> String {
+    let secs_of_day = ts_secs % 86_400;
+    let h = secs_of_day / 3600;
+    let m = (secs_of_day % 3600) / 60;
+    let s = secs_of_day % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 fn draw_alert_box(canvas: &mut Canvas, y: i32, border: Rgb565, title: &str, body: &str) {
     let rect = Rectangle::new(Point::new(8, y), Size::new(DISPLAY_WIDTH - 16, 40));
     let style = PrimitiveStyleBuilder::new()
@@ -794,7 +1019,13 @@ fn draw_footer_bar(state: &AppState, canvas: &mut Canvas) {
         ConnectModal::MdnsDiscover { .. } => "F/X:Move   Enter:Inspect   ESC:Cancel",
         ConnectModal::ConfirmMdns { .. } => "Optional token   Enter:Confirm   ESC:Cancel",
         ConnectModal::ConfirmDisconnect { .. } => "F/X:Option   Enter:Confirm   ESC:Cancel",
-        ConnectModal::None => "Z/C:Tab  F/X:Move  Enter:Sel  ESC:Exit",
+        ConnectModal::None => match state.screen {
+            Screen::Messages if state.active_message_id.is_some() => {
+                "F/X:Scroll   ESC:Back to Messages"
+            }
+            Screen::Messages => "Z/C:Tab F/X:Sel Enter:Open Del:Clr ESC:Exit",
+            _ => "Z/C:Tab  F/X:Move  Enter:Sel  ESC:Exit",
+        },
     };
     let style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
     let _ =
@@ -866,11 +1097,34 @@ mod tests {
             ..NodeStatus::default()
         });
 
-        for screen in [Screen::Status, Screen::Connect, Screen::Capabilities] {
+        for screen in [
+            Screen::Status,
+            Screen::Connect,
+            Screen::Capabilities,
+            Screen::Messages,
+        ] {
             state.screen = screen;
             render_app(&state, &mut canvas);
             assert!(canvas.non_zero_pixels() > 100);
         }
+
+        // Also render populated Messages list + detail view with unread badge.
+        state.apply_notifications(vec![clawzero_common::ipc::NotificationEntry {
+            id: 1,
+            title: "Deploy Succeeded".to_string(),
+            body: "Release v0.2.0 deployed cleanly to production.".to_string(),
+            priority: NotificationPriority::TimeSensitive,
+            delivery: clawzero_common::ipc::NotificationDelivery::Overlay,
+            timestamp_secs: 1_700_000_000,
+            read: false,
+        }]);
+        state.screen = Screen::Messages;
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
+
+        state.active_message_id = Some(1);
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
     }
 
     #[test]

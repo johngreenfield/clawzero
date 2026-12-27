@@ -52,6 +52,27 @@ async fn main() {
                     std::process::exit(1);
                 }
             },
+            "--notifications" => match client.list_notifications().await {
+                Ok(notifications) => {
+                    let pretty = serde_json::to_string_pretty(&notifications).unwrap_or_default();
+                    println!("{pretty}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC notifications failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--clear-notifications" => match client.clear_notifications().await {
+                Ok(_) => {
+                    println!("Cleared notifications");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC clear_notifications failed: {err}");
+                    std::process::exit(1);
+                }
+            },
             "--pair" => {
                 let Some(target) = args.get(2) else {
                     eprintln!("Usage: clawzero-ui --pair <setup-code-or-url> [--token <token>]");
@@ -148,7 +169,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --pair, --set-capability, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --pair, --set-capability, --disconnect"
                 );
                 std::process::exit(2);
             }

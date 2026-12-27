@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 #[cfg(all(feature = "device", target_os = "linux"))]
-use clawzero_common::ipc::{DiscoveredGateway, IpcResponse, NodeStatus};
+use clawzero_common::ipc::{DiscoveredGateway, IpcResponse, NodeStatus, NotificationEntry};
 #[cfg(all(feature = "device", target_os = "linux"))]
 use clawzero_common::ipc_client::IpcClient;
 #[cfg(all(feature = "device", target_os = "linux"))]
@@ -376,14 +376,29 @@ pub async fn run_device(client: IpcClient) {
 
     // Background 1s IPC status poller.
     let (status_tx, mut status_rx) = mpsc::channel::<Result<NodeStatus, String>>(4);
+    let (notif_tx, mut notif_rx) = mpsc::channel::<Vec<NotificationEntry>>(4);
     let poll_client = client.clone().with_timeout(Duration::from_millis(500));
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut last_unread: Option<usize> = None;
         loop {
             ticker.tick().await;
             let res = poll_client.status().await.map_err(|e| e.to_string());
+            let should_fetch_notifs = match &res {
+                Ok(st) => {
+                    let changed = last_unread != Some(st.unread_notifications);
+                    last_unread = Some(st.unread_notifications);
+                    changed
+                }
+                Err(_) => false,
+            };
             if status_tx.send(res).await.is_err() {
                 break;
+            }
+            if should_fetch_notifs {
+                if let Ok(list) = poll_client.list_notifications().await {
+                    let _ = notif_tx.send(list).await;
+                }
             }
         }
     });
@@ -416,6 +431,10 @@ pub async fn run_device(client: IpcClient) {
                     Ok(status) => app.apply_status(status),
                     Err(err) => app.apply_daemon_error(err),
                 }
+                dirty = true;
+            }
+            Some(list) = notif_rx.recv() => {
+                app.apply_notifications(list);
                 dirty = true;
             }
             Some(mdns_res) = mdns_rx.recv() => {
@@ -522,6 +541,22 @@ pub async fn run_device(client: IpcClient) {
                             Err(err) => app.set_toast(format!("Toggle failed: {err}")),
                         }
                     }
+                    UiAction::RefreshNotifications => {
+                        if let Ok(list) = action_client.list_notifications().await {
+                            app.apply_notifications(list);
+                        }
+                    }
+                    UiAction::MarkNotificationRead { id } => {
+                        if let Ok(list) = action_client.mark_notification_read(id).await {
+                            app.apply_notifications(list);
+                        }
+                    }
+                    UiAction::ClearNotifications => {
+                        match action_client.clear_notifications().await {
+                            Ok(list) => app.apply_notifications(list),
+                            Err(err) => app.set_toast(format!("Clear failed: {err}")),
+                        }
+                    }
                 }
                 dirty = true;
             }
@@ -543,7 +578,7 @@ fn map_evdev_key(key: Key, shift: bool) -> Option<UiEvent> {
         Key::KEY_UP => Some(UiEvent::Up),
         Key::KEY_DOWN => Some(UiEvent::Down),
         Key::KEY_ENTER | Key::KEY_KPENTER => Some(UiEvent::Select),
-        Key::KEY_BACKSPACE => Some(UiEvent::Backspace),
+        Key::KEY_BACKSPACE | Key::KEY_DELETE => Some(UiEvent::Backspace),
         Key::KEY_ESC => Some(UiEvent::Back),
         _ => evdev_key_to_char(key, shift).map(UiEvent::Char),
     }

@@ -1,6 +1,7 @@
 pub mod camera;
 pub mod discovery;
 pub mod gateway;
+pub mod notifications;
 pub mod telemetry;
 
 use std::path::PathBuf;
@@ -12,16 +13,19 @@ use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
     Capability, ConnectionState, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
-    MAX_IPC_LINE_BYTES,
+    NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
     decode_pairing_setup_code, normalize_tls_fingerprint, validate_gateway_url,
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 use crate::gateway::GatewayCommand;
+use crate::notifications::{
+    now_unix_secs, NotificationEvent, NotificationStore, SanitizedNotification,
+};
 
 /// Shared runtime state owned by `clawzero-daemon`.
 #[derive(Debug)]
@@ -34,6 +38,9 @@ pub struct DaemonState {
     connection_state: ConnectionState,
     status_message: Option<String>,
     last_command: Option<String>,
+    last_command_at: Option<u64>,
+    notifications: NotificationStore,
+    notification_tx: broadcast::Sender<NotificationEvent>,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
 }
 
@@ -45,6 +52,7 @@ impl DaemonState {
             config.save_atomic(&config_path)?;
         }
         let credentials = CredentialStore::load_or_create(&credentials_path)?;
+        let (notification_tx, _) = broadcast::channel(16);
         Ok(Self {
             config,
             config_path,
@@ -54,6 +62,9 @@ impl DaemonState {
             connection_state: ConnectionState::Disconnected,
             status_message: None,
             last_command: None,
+            last_command_at: None,
+            notifications: NotificationStore::new(),
+            notification_tx,
             gateway_tx: None,
         })
     }
@@ -62,6 +73,11 @@ impl DaemonState {
     pub fn with_gateway_tx(mut self, tx: mpsc::Sender<GatewayCommand>) -> Self {
         self.gateway_tx = Some(tx);
         self
+    }
+
+    /// Subscribe to incoming notification events (internal hook for CZ-12 audio chime).
+    pub fn subscribe_notifications(&self) -> broadcast::Receiver<NotificationEvent> {
+        self.notification_tx.subscribe()
     }
 
     /// Build a [`NodeStatus`] snapshot from the current daemon state.
@@ -78,6 +94,8 @@ impl DaemonState {
                 self.config.hardware.power_supply_path.as_deref(),
             ),
             last_command: self.last_command.clone(),
+            last_command_at: self.last_command_at,
+            unread_notifications: self.notifications.unread_count(),
         }
     }
 
@@ -110,9 +128,24 @@ impl DaemonState {
         self.status_message = message;
     }
 
-    /// Record the most recent `node.invoke.request` command name.
+    /// Record the most recent `node.invoke.request` command name and UTC timestamp.
     pub fn record_last_command(&mut self, command: String) {
         self.last_command = Some(command);
+        self.last_command_at = Some(now_unix_secs());
+    }
+
+    /// Store an incoming `system.notify` notification and notify internal subscribers.
+    pub fn push_notification(&mut self, notif: SanitizedNotification) -> NotificationEntry {
+        let ts = now_unix_secs();
+        let entry = self.notifications.push(notif, ts);
+        let _ = self.notification_tx.send(NotificationEvent {
+            id: entry.id,
+            title: entry.title.clone(),
+            priority: entry.priority,
+            delivery: entry.delivery,
+            timestamp_secs: entry.timestamp_secs,
+        });
+        entry
     }
 
     /// Atomically persist a post-approval Gateway `deviceToken` grant (`0600`).
@@ -305,6 +338,29 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 } else {
                     "disconnected".to_string()
                 }),
+            }
+        }
+        IpcRequest::ListNotifications => {
+            let guard = state.lock().await;
+            IpcResponse::Notifications {
+                notifications: guard.notifications.list(),
+                unread_count: guard.notifications.unread_count(),
+            }
+        }
+        IpcRequest::MarkNotificationRead { id } => {
+            let mut guard = state.lock().await;
+            guard.notifications.mark_read(id);
+            IpcResponse::Notifications {
+                notifications: guard.notifications.list(),
+                unread_count: guard.notifications.unread_count(),
+            }
+        }
+        IpcRequest::ClearNotifications => {
+            let mut guard = state.lock().await;
+            guard.notifications.clear();
+            IpcResponse::Notifications {
+                notifications: Vec::new(),
+                unread_count: 0,
             }
         }
     }

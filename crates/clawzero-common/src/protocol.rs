@@ -261,6 +261,10 @@ pub fn build_node_capabilities(
         commands.push("device.status".to_string());
     }
 
+    // Safe non-invasive notification sink enabled by default on OpenClaw nodes.
+    caps.push("system".to_string());
+    commands.push("system.notify".to_string());
+
     if cfg.camera_enabled {
         caps.push("camera".to_string());
         commands.push("camera.snap".to_string());
@@ -357,8 +361,8 @@ mod tests {
             camera_enabled: false,
         };
         let (caps, cmds, perms) = build_node_capabilities(&disabled);
-        assert_eq!(caps, vec!["device"]);
-        assert_eq!(cmds, vec!["device.info", "device.status"]);
+        assert_eq!(caps, vec!["device", "system"]);
+        assert_eq!(cmds, vec!["device.info", "device.status", "system.notify"]);
         assert_eq!(perms.get("camera"), Some(&false));
 
         let enabled = CapabilityConfig {
@@ -366,8 +370,16 @@ mod tests {
             camera_enabled: true,
         };
         let (caps, cmds, perms) = build_node_capabilities(&enabled);
-        assert_eq!(caps, vec!["device", "camera"]);
-        assert_eq!(cmds, vec!["device.info", "device.status", "camera.snap"]);
+        assert_eq!(caps, vec!["device", "system", "camera"]);
+        assert_eq!(
+            cmds,
+            vec![
+                "device.info",
+                "device.status",
+                "system.notify",
+                "camera.snap"
+            ]
+        );
         assert_eq!(perms.get("camera"), Some(&true));
     }
 

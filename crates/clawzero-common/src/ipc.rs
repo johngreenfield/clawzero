@@ -95,6 +95,39 @@ pub enum ConnectionState {
     Connected,
 }
 
+/// OpenClaw `system.notify` notification priority level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotificationPriority {
+    Passive,
+    #[default]
+    Active,
+    TimeSensitive,
+}
+
+/// OpenClaw `system.notify` delivery mode hint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotificationDelivery {
+    System,
+    Overlay,
+    #[default]
+    Auto,
+}
+
+/// A stored `system.notify` notification entry in the daemon's bounded ring buffer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationEntry {
+    pub id: u64,
+    pub title: String,
+    pub body: String,
+    pub priority: NotificationPriority,
+    pub delivery: NotificationDelivery,
+    /// UTC Unix timestamp in seconds when the notification was received.
+    pub timestamp_secs: u64,
+    pub read: bool,
+}
+
 /// Snapshot of daemon and device state displayed by `clawzero-ui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -110,6 +143,10 @@ pub struct NodeStatus {
     pub battery_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_at: Option<u64>,
+    #[serde(default)]
+    pub unread_notifications: usize,
 }
 
 impl Default for NodeStatus {
@@ -124,6 +161,8 @@ impl Default for NodeStatus {
             capabilities: CapabilityConfig::default(),
             battery_percent: None,
             last_command: None,
+            last_command_at: None,
+            unread_notifications: 0,
         }
     }
 }
@@ -174,6 +213,11 @@ pub enum IpcRequest {
         #[serde(default)]
         forget: bool,
     },
+    ListNotifications,
+    MarkNotificationRead {
+        id: u64,
+    },
+    ClearNotifications,
 }
 
 impl std::fmt::Debug for IpcRequest {
@@ -211,6 +255,12 @@ impl std::fmt::Debug for IpcRequest {
                 .debug_struct("Disconnect")
                 .field("forget", forget)
                 .finish(),
+            Self::ListNotifications => write!(f, "ListNotifications"),
+            Self::MarkNotificationRead { id } => f
+                .debug_struct("MarkNotificationRead")
+                .field("id", id)
+                .finish(),
+            Self::ClearNotifications => write!(f, "ClearNotifications"),
         }
     }
 }
@@ -223,6 +273,10 @@ pub enum IpcResponse {
     Status(NodeStatus),
     DiscoveredGateways {
         gateways: Vec<DiscoveredGateway>,
+    },
+    Notifications {
+        notifications: Vec<NotificationEntry>,
+        unread_count: usize,
     },
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -258,6 +312,9 @@ mod tests {
                 from_mdns: false,
             },
             IpcRequest::Disconnect { forget: false },
+            IpcRequest::ListNotifications,
+            IpcRequest::MarkNotificationRead { id: 7 },
+            IpcRequest::ClearNotifications,
         ];
 
         for req in requests {
@@ -269,6 +326,18 @@ mod tests {
         let responses = [
             IpcResponse::Pong,
             IpcResponse::Status(NodeStatus::default()),
+            IpcResponse::Notifications {
+                notifications: vec![NotificationEntry {
+                    id: 1,
+                    title: "Hello".to_string(),
+                    body: "World".to_string(),
+                    priority: NotificationPriority::TimeSensitive,
+                    delivery: NotificationDelivery::Overlay,
+                    timestamp_secs: 1_700_000_000,
+                    read: false,
+                }],
+                unread_count: 1,
+            },
             IpcResponse::Ok {
                 message: Some("queued".to_string()),
             },

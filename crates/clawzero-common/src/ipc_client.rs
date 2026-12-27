@@ -6,7 +6,7 @@ use tokio::time::timeout;
 use crate::error::ClawZeroError;
 use crate::ipc::{
     Capability, DiscoveredGateway, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
-    MAX_IPC_LINE_BYTES,
+    NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -182,6 +182,51 @@ impl IpcClient {
     /// Request Gateway disconnection (optionally forgetting saved URL and deviceToken).
     pub async fn disconnect(&self, forget: bool) -> Result<IpcResponse, ClawZeroError> {
         self.request(&IpcRequest::Disconnect { forget }).await
+    }
+
+    /// Fetch the daemon's stored notifications (newest first).
+    pub async fn list_notifications(&self) -> Result<Vec<NotificationEntry>, ClawZeroError> {
+        match self.request(&IpcRequest::ListNotifications).await? {
+            IpcResponse::Notifications { notifications, .. } => Ok(notifications),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to list_notifications: {other:?}"
+            ))),
+        }
+    }
+
+    /// Mark a notification as read by `id` and return the updated notification list.
+    pub async fn mark_notification_read(
+        &self,
+        id: u64,
+    ) -> Result<Vec<NotificationEntry>, ClawZeroError> {
+        match self
+            .request(&IpcRequest::MarkNotificationRead { id })
+            .await?
+        {
+            IpcResponse::Notifications { notifications, .. } => Ok(notifications),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to mark_notification_read: {other:?}"
+            ))),
+        }
+    }
+
+    /// Clear all stored notifications and return the empty list.
+    pub async fn clear_notifications(&self) -> Result<Vec<NotificationEntry>, ClawZeroError> {
+        match self.request(&IpcRequest::ClearNotifications).await? {
+            IpcResponse::Notifications { notifications, .. } => Ok(notifications),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to clear_notifications: {other:?}"
+            ))),
+        }
     }
 }
 
