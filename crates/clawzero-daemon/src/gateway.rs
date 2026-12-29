@@ -1050,7 +1050,14 @@ async fn dispatch_node_invoke(
                         let work = Ok(serde_json::to_string(&payload));
                         encode_bounded_invoke_result(req, work)
                     }
-                    Err(err) => make_err(err.code(), err.message().to_string()),
+                    Err(err) => {
+                        eprintln!(
+                            "clawzero-daemon: audio.play failed ({}): {}",
+                            err.code(),
+                            err.message()
+                        );
+                        make_err(err.code(), err.message().to_string())
+                    }
                 }
             }
         }

@@ -27,6 +27,18 @@ pub const DEFAULT_AUDIO_SAMPLE_RATE: u32 = 16_000;
 /// Hard timeout for `audio.play` ALSA playback subprocesses.
 pub const AUDIO_PLAY_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Leading silence prepended to synthesized tones so the ES8389 speaker amp wakes up cleanly.
+pub const TONE_LEADING_SILENCE_MS: u32 = 500;
+
+/// Trailing silence appended to synthesized tones so the final note is not clipped on close.
+pub const TONE_TRAILING_SILENCE_MS: u32 = 200;
+
+/// Retry interval when ALSA reports `Device or resource busy` (e.g., PipeWire idle-suspend window).
+pub const ALSA_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(750);
+
+/// Maximum total retry window for transient ALSA busy errors (~7.5s covers PipeWire's ~5s hold).
+pub const ALSA_BUSY_RETRY_BUDGET: Duration = Duration::from_millis(7_500);
+
 /// Environment variable to force mock ALSA capture/playback in tests (`1` / `true`).
 pub const AUDIO_MOCK_ENV: &str = "CLAWZERO_AUDIO_MOCK";
 
@@ -122,17 +134,21 @@ impl AudioEngine {
         }
     }
 
-    /// Attempt to play a notification chime without blocking or queueing behind active audio I/O.
+    /// Attempt to play a notification chime without blocking or queueing behind active ClawZero audio I/O.
     ///
-    /// Returns `true` if the lock was acquired and playback succeeded, `false` if busy or failed.
-    pub async fn try_play_chime_nonblocking(&self, device: &str, tone: BuiltInTone) -> bool {
+    /// Returns `Ok(true)` if played, `Ok(false)` if skipped because ClawZero audio is currently busy,
+    /// or `Err(AudioError)` if ALSA playback failed (after bounded busy retries).
+    pub async fn try_play_chime_nonblocking(
+        &self,
+        device: &str,
+        tone: BuiltInTone,
+    ) -> Result<bool, AudioError> {
         let Ok(_guard) = self.lock.try_lock() else {
-            return false;
+            return Ok(false);
         };
         let pcm = synthesize_tone_pcm16(tone);
-        play_raw_pcm_16k_mono(device, &pcm, Duration::from_secs(5))
-            .await
-            .is_ok()
+        play_raw_pcm_16k_mono(device, &pcm, Duration::from_secs(6)).await?;
+        Ok(true)
     }
 }
 
@@ -494,27 +510,66 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<u64, AudioError> {
     Ok(duration_ms)
 }
 
-/// Synthesize a pure-Rust 16 kHz S16_LE mono PCM tone with soft fade-in/fade-out envelopes.
+/// Synthesize a pure-Rust 16 kHz S16_LE mono PCM tone with ES8389 wake-up padding
+/// (500 ms leading silence, 200 ms trailing silence) and 10 ms fade-in/fade-out envelopes.
 pub fn synthesize_tone_pcm16(tone: BuiltInTone) -> Vec<u8> {
     let mut pcm = Vec::new();
+    append_silence(&mut pcm, TONE_LEADING_SILENCE_MS);
     match tone {
         BuiltInTone::Beep => {
-            append_sine_segment(&mut pcm, 880.0, 120, 0.35);
+            append_sine_segment(&mut pcm, 880.0, 260, 0.45);
         }
         BuiltInTone::Chime => {
-            append_sine_segment(&mut pcm, 659.25, 110, 0.32); // E5
-            append_silence(&mut pcm, 20);
-            append_sine_segment(&mut pcm, 880.0, 160, 0.35); // A5
+            append_sine_segment(&mut pcm, 659.25, 160, 0.45); // E5
+            append_silence(&mut pcm, 30);
+            append_sine_segment(&mut pcm, 880.0, 220, 0.48); // A5
         }
         BuiltInTone::Alert => {
-            append_sine_segment(&mut pcm, 1046.5, 100, 0.40); // C6
+            append_sine_segment(&mut pcm, 1046.5, 120, 0.50); // C6
             append_silence(&mut pcm, 45);
-            append_sine_segment(&mut pcm, 1318.5, 100, 0.42); // E6
+            append_sine_segment(&mut pcm, 1318.5, 120, 0.52); // E6
             append_silence(&mut pcm, 45);
-            append_sine_segment(&mut pcm, 1046.5, 140, 0.40); // C6
+            append_sine_segment(&mut pcm, 1046.5, 160, 0.50); // C6
         }
     }
+    append_silence(&mut pcm, TONE_TRAILING_SILENCE_MS);
     pcm
+}
+
+/// Detect whether an ALSA stderr/error string indicates a transient `Device or resource busy` (`EBUSY`) condition.
+pub fn is_alsa_busy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("device or resource busy") || lower.contains("ebusy")
+}
+
+/// Retry an ALSA operation with bounded backoff when it fails with `Device or resource busy`.
+pub async fn retry_on_alsa_busy<T, F, Fut>(
+    retry_interval: Duration,
+    retry_budget: Duration,
+    mut op: F,
+) -> Result<T, AudioError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, AudioError>>,
+{
+    let started = std::time::Instant::now();
+    loop {
+        match op().await {
+            Ok(val) => return Ok(val),
+            Err(AudioError::Unavailable(msg)) if is_alsa_busy_error(&msg) => {
+                let elapsed = started.elapsed();
+                if elapsed >= retry_budget {
+                    return Err(AudioError::Unavailable(format!(
+                        "ALSA device remained busy after {:.1}s (PipeWire or another app may be holding ES8389Audio): {msg}",
+                        elapsed.as_secs_f32()
+                    )));
+                }
+                let wait = retry_interval.min(retry_budget.saturating_sub(elapsed));
+                tokio::time::sleep(wait).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 fn append_silence(out: &mut Vec<u8>, duration_ms: u32) {
@@ -567,53 +622,51 @@ async fn capture_raw_pcm(
 
     let ceil_secs = duration_ms.div_ceil(1000).max(1);
     let hard_timeout = Duration::from_millis(duration_ms.saturating_add(5_000));
+    let rate_str = sample_rate.to_string();
+    let secs_str = ceil_secs.to_string();
 
-    let mut cmd = Command::new("arecord");
-    cmd.args([
-        "-D",
-        device,
-        "-q",
-        "-t",
-        "raw",
-        "-f",
-        "S16_LE",
-        "-r",
-        &sample_rate.to_string(),
-        "-c",
-        "1",
-        "-d",
-        &ceil_secs.to_string(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
+        let rate_str = rate_str.clone();
+        let secs_str = secs_str.clone();
+        async move {
+            let mut cmd = Command::new("arecord");
+            cmd.args([
+                "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate_str, "-c", "1", "-d",
+                &secs_str,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-    let output = timeout(hard_timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            AudioError::Timeout(format!(
-                "arecord timed out after {} ms",
-                hard_timeout.as_millis()
-            ))
-        })?
-        .map_err(|e| AudioError::Unavailable(format!("failed to execute arecord: {e}")))?;
+            let output = timeout(hard_timeout, cmd.output())
+                .await
+                .map_err(|_| {
+                    AudioError::Timeout(format!(
+                        "arecord timed out after {} ms",
+                        hard_timeout.as_millis()
+                    ))
+                })?
+                .map_err(|e| AudioError::Unavailable(format!("failed to execute arecord: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("non-zero exit status")
-            .trim();
-        return Err(AudioError::Unavailable(format!(
-            "arecord failed ({}): {detail}",
-            output.status
-        )));
-    }
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("non-zero exit status")
+                    .trim();
+                return Err(AudioError::Unavailable(format!(
+                    "arecord failed ({}): {detail}",
+                    output.status
+                )));
+            }
 
-    Ok(output.stdout)
+            Ok(output.stdout)
+        }
+    })
+    .await
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -639,7 +692,10 @@ async fn play_raw_pcm_16k_mono(
     let args = [
         "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-",
     ];
-    pipe_to_aplay(&args, pcm, hard_timeout).await
+    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
+        pipe_to_aplay(&args, pcm, hard_timeout)
+    })
+    .await
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -662,7 +718,10 @@ async fn play_wav_bytes(
         return Ok(());
     }
     let args = ["-D", device, "-q", "-"];
-    pipe_to_aplay(&args, wav, hard_timeout).await
+    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
+        pipe_to_aplay(&args, wav, hard_timeout)
+    })
+    .await
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -767,18 +826,94 @@ mod tests {
 
     #[test]
     fn synthesizes_tones_with_fade_envelope_and_bounds() {
+        let lead_bytes =
+            (DEFAULT_AUDIO_SAMPLE_RATE as usize * TONE_LEADING_SILENCE_MS as usize) / 1000 * 2;
+        let trail_bytes =
+            (DEFAULT_AUDIO_SAMPLE_RATE as usize * TONE_TRAILING_SILENCE_MS as usize) / 1000 * 2;
+
         for tone in [BuiltInTone::Beep, BuiltInTone::Chime, BuiltInTone::Alert] {
             let pcm = synthesize_tone_pcm16(tone);
-            assert!(!pcm.is_empty());
+            assert!(pcm.len() > lead_bytes + trail_bytes);
             assert_eq!(pcm.len() % 2, 0);
-            // First and last samples must be 0 due to fade-in/fade-out envelope (no speaker pop).
-            let first = i16::from_le_bytes([pcm[0], pcm[1]]);
-            let last = i16::from_le_bytes([pcm[pcm.len() - 2], pcm[pcm.len() - 1]]);
+
+            // Exact 500 ms leading silence and 200 ms trailing silence must be all zero.
+            assert!(pcm[..lead_bytes].iter().all(|&b| b == 0));
+            assert!(pcm[pcm.len() - trail_bytes..].iter().all(|&b| b == 0));
+
+            // Audible region starts and ends cleanly at 0 (fade-in/out) and contains non-zero waveform.
+            let audible = &pcm[lead_bytes..pcm.len() - trail_bytes];
+            let first = i16::from_le_bytes([audible[0], audible[1]]);
+            let last = i16::from_le_bytes([audible[audible.len() - 2], audible[audible.len() - 1]]);
             assert_eq!(first, 0);
             assert_eq!(last, 0);
-            // Must contain non-zero signal in the middle.
-            assert!(pcm.iter().any(|&b| b != 0));
+            assert!(audible.iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn detects_alsa_busy_errors() {
+        assert!(is_alsa_busy_error(
+            "aplay: main:831: audio open error: Device or resource busy"
+        ));
+        assert!(is_alsa_busy_error("ALSA lib pcm_hw.c: EBUSY"));
+        assert!(!is_alsa_busy_error("aplay: No such file or directory"));
+        assert!(!is_alsa_busy_error("broken pipe"));
+    }
+
+    #[tokio::test]
+    async fn retries_transient_alsa_busy_and_stops_after_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Succeeds on 3rd attempt after two transient Device or resource busy errors.
+        let attempts = AtomicUsize::new(0);
+        let ok_res =
+            retry_on_alsa_busy(Duration::from_millis(5), Duration::from_millis(200), || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(AudioError::Unavailable(
+                            "aplay failed: audio open error: Device or resource busy".to_string(),
+                        ))
+                    } else {
+                        Ok(42usize)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(ok_res, Ok(42));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // 2. Stops after retry budget expires and surfaces clear PipeWire/ES8389Audio guidance.
+        let busy_attempts = AtomicUsize::new(0);
+        let err_res: Result<(), AudioError> =
+            retry_on_alsa_busy(Duration::from_millis(5), Duration::from_millis(25), || {
+                busy_attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err(AudioError::Unavailable(
+                        "audio open error: Device or resource busy".to_string(),
+                    ))
+                }
+            })
+            .await;
+        assert!(busy_attempts.load(Ordering::SeqCst) >= 2);
+        match err_res {
+            Err(AudioError::Unavailable(msg)) => {
+                assert!(msg.contains("PipeWire"));
+                assert!(msg.contains("ES8389Audio"));
+            }
+            other => panic!("expected Unavailable busy error, got {other:?}"),
+        }
+
+        // 3. Non-busy errors are not retried.
+        let non_busy_attempts = AtomicUsize::new(0);
+        let non_busy_res: Result<(), AudioError> =
+            retry_on_alsa_busy(Duration::from_millis(5), Duration::from_millis(100), || {
+                non_busy_attempts.fetch_add(1, Ordering::SeqCst);
+                async move { Err(AudioError::Unavailable("No such device".to_string())) }
+            })
+            .await;
+        assert!(non_busy_res.is_err());
+        assert_eq!(non_busy_attempts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

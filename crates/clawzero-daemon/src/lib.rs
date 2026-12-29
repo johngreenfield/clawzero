@@ -206,7 +206,13 @@ pub async fn run_notification_chime_loop(
                             )
                         };
                         if let Some(tone) = select_notification_chime(speaker_on, chime_on, ev.priority) {
-                            let _ = audio.try_play_chime_nonblocking(&device, tone).await;
+                            if let Err(err) = audio.try_play_chime_nonblocking(&device, tone).await {
+                                eprintln!(
+                                    "clawzero-daemon: notification chime failed ({}): {}",
+                                    err.code(),
+                                    err.message()
+                                );
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
