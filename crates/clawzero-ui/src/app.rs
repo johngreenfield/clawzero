@@ -95,6 +95,7 @@ pub enum UiAction {
         id: u64,
     },
     ClearNotifications,
+    ProbeExpansion,
     Quit,
 }
 
@@ -149,6 +150,8 @@ pub const CAPS_MENU_ITEMS: &[&str] = &[
     "Mic (audio.record)",
     "Spkr (audio.play)",
     "Notify Chime",
+    "Loc (location.get)",
+    "Probe Exp Cap",
 ];
 
 const MAX_URL_INPUT_LEN: usize = 128;
@@ -557,6 +560,11 @@ impl AppState {
                     .as_ref()
                     .map(|s| s.notify_chime_enabled)
                     .unwrap_or(true);
+                let current_loc = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.location_enabled)
+                    .unwrap_or(false);
                 match self.caps_index {
                     0 => UiAction::SetCapability {
                         capability: Capability::Telemetry,
@@ -611,6 +619,14 @@ impl AppState {
                         capability: Capability::Chime,
                         enabled: !current_chime,
                     },
+                    8 => UiAction::SetCapability {
+                        capability: Capability::Location,
+                        enabled: !current_loc,
+                    },
+                    9 => {
+                        self.set_toast("Probing EXT.CAP...");
+                        UiAction::ProbeExpansion
+                    }
                     _ => UiAction::None,
                 }
             }
@@ -1099,6 +1115,22 @@ mod tests {
                 enabled: false,
             }
         );
+
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 8);
+        assert_eq!(app.caps_scroll, 5);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCapability {
+                capability: Capability::Location,
+                enabled: true,
+            }
+        );
+
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 9);
+        assert_eq!(app.caps_scroll, 6);
+        assert_eq!(app.handle_event(UiEvent::Select), UiAction::ProbeExpansion);
 
         // Wrap back to top: caps_index == 0, caps_scroll == 0
         app.handle_event(UiEvent::Char('x'));

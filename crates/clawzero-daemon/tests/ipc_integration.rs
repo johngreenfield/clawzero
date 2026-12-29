@@ -137,6 +137,15 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
         .expect("disable chime");
     assert!(!audio_st.notify_chime_enabled);
 
+    let loc_st = client
+        .set_capability(Capability::Location, true)
+        .await
+        .expect("enable location");
+    assert!(loc_st.location_enabled);
+
+    // 3d. Expansion probe IPC round-trip works cleanly without physical cap hardware
+    let _probed = client.probe_expansion().await.expect("probe expansion");
+
     // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect works
     let rejected = client
         .start_pairing(
@@ -199,6 +208,7 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert!(reloaded.audio_mic_enabled);
     assert!(reloaded.audio_speaker_enabled);
     assert!(!reloaded.notify_chime_enabled);
+    assert!(reloaded.location_enabled);
     assert_eq!(
         reloaded.gateway_url.as_deref(),
         Some("wss://gateway.example.ts.net")

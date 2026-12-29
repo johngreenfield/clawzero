@@ -69,6 +69,7 @@ pub async fn run_sim(client: IpcClient) {
     let (status_tx, mut status_rx) = mpsc::channel::<Result<NodeStatus, String>>(4);
     let (notif_tx, mut notif_rx) = mpsc::channel::<Vec<NotificationEntry>>(4);
     let poll_client = client.clone().with_timeout(Duration::from_millis(500));
+    let poll_status_tx = status_tx.clone();
     let poll_notif_tx = notif_tx.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -84,7 +85,7 @@ pub async fn run_sim(client: IpcClient) {
                 }
                 Err(_) => false,
             };
-            if status_tx.send(res).await.is_err() {
+            if poll_status_tx.send(res).await.is_err() {
                 break;
             }
             if should_fetch_notifs {
@@ -238,6 +239,15 @@ pub async fn run_sim(client: IpcClient) {
                     Ok(list) => app.apply_notifications(list),
                     Err(err) => app.set_toast(format!("Clear failed: {err}")),
                 },
+                UiAction::ProbeExpansion => {
+                    let probe_client = action_client.clone();
+                    let tx = status_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = probe_client.probe_expansion().await;
+                        let res = probe_client.status().await.map_err(|e| e.to_string());
+                        let _ = tx.send(res).await;
+                    });
+                }
             }
         }
 

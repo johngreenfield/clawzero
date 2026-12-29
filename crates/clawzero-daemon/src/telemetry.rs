@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use clawzero_common::config::HardwareOverrides;
+use clawzero_common::ipc::ExpansionCapInfo;
 
 /// Optional environment variable overriding the Linux `/sys/class/power_supply/*` directory.
 pub const POWER_SUPPLY_DIR_ENV: &str = "CLAWZERO_POWER_SUPPLY_DIR";
@@ -20,6 +21,8 @@ pub struct DeviceInfoPayload {
     pub arch: String,
     pub kernel: String,
     pub cpu_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion_cap: Option<ExpansionCapInfo>,
 }
 
 /// Battery telemetry section inside `device.status`.
@@ -121,6 +124,8 @@ pub struct DeviceStatusPayload {
     pub network: NetworkStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtc: Option<RtcStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion_cap: Option<ExpansionCapInfo>,
     pub uptime_seconds: f64,
 }
 
@@ -319,6 +324,7 @@ mod platform {
             arch: std::env::consts::ARCH.to_string(),
             kernel,
             cpu_count,
+            expansion_cap: None,
         }
     }
 
@@ -385,6 +391,7 @@ mod platform {
             cpu,
             network,
             rtc,
+            expansion_cap: None,
             uptime_seconds,
         }
     }
@@ -591,6 +598,7 @@ mod platform {
             arch: std::env::consts::ARCH.to_string(),
             kernel: "mock-kernel".to_string(),
             cpu_count,
+            expansion_cap: None,
         }
     }
 
@@ -650,6 +658,7 @@ mod platform {
                 device: Some("rtc0".to_string()),
                 time: Some("2026-12-22T16:30:00Z".to_string()),
             }),
+            expansion_cap: None,
             uptime_seconds: 1234.5,
         }
     }

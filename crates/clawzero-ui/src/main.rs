@@ -74,6 +74,17 @@ async fn main() {
                     std::process::exit(1);
                 }
             },
+            "--probe-caps" => match client.probe_expansion().await {
+                Ok(cap) => {
+                    let pretty = serde_json::to_string_pretty(&cap).unwrap_or_default();
+                    println!("{pretty}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC probe_expansion failed: {err}");
+                    std::process::exit(1);
+                }
+            },
             "--pair" => {
                 let Some(target) = args.get(2) else {
                     eprintln!("Usage: clawzero-ui --pair <setup-code-or-url> [--token <token>]");
@@ -115,7 +126,7 @@ async fn main() {
             "--set-capability" => {
                 let (Some(cap_arg), Some(val_arg)) = (args.get(2), args.get(3)) else {
                     eprintln!(
-                        "Usage: clawzero-ui --set-capability <telemetry|camera|mic|speaker|chime> <on|off>"
+                        "Usage: clawzero-ui --set-capability <telemetry|camera|mic|speaker|chime|location> <on|off>"
                     );
                     std::process::exit(2);
                 };
@@ -125,9 +136,10 @@ async fn main() {
                     "mic" => Capability::Mic,
                     "speaker" => Capability::Speaker,
                     "chime" => Capability::Chime,
+                    "location" => Capability::Location,
                     other => {
                         eprintln!(
-                            "Unknown capability '{other}' (expected 'telemetry', 'camera', 'mic', 'speaker', or 'chime')"
+                            "Unknown capability '{other}' (expected 'telemetry', 'camera', 'mic', 'speaker', 'chime', or 'location')"
                         );
                         std::process::exit(2);
                     }
@@ -246,7 +258,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
                 );
                 std::process::exit(2);
             }

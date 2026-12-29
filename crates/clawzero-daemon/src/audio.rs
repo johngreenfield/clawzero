@@ -36,8 +36,8 @@ pub const TONE_TRAILING_SILENCE_MS: u32 = 200;
 /// Retry interval when ALSA reports `Device or resource busy` (e.g., PipeWire idle-suspend window).
 pub const ALSA_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(750);
 
-/// Maximum total retry window for transient ALSA busy errors (~7.5s covers PipeWire's ~5s hold).
-pub const ALSA_BUSY_RETRY_BUDGET: Duration = Duration::from_millis(7_500);
+/// Maximum total retry window for transient ALSA busy errors (10s covers back-to-back PipeWire idle-suspend holds).
+pub const ALSA_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(10);
 
 /// Environment variable to force mock ALSA capture/playback in tests (`1` / `true`).
 pub const AUDIO_MOCK_ENV: &str = "CLAWZERO_AUDIO_MOCK";
@@ -852,6 +852,7 @@ mod tests {
 
     #[test]
     fn detects_alsa_busy_errors() {
+        assert_eq!(ALSA_BUSY_RETRY_BUDGET, Duration::from_secs(10));
         assert!(is_alsa_busy_error(
             "aplay: main:831: audio open error: Device or resource busy"
         ));

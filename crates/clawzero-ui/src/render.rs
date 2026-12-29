@@ -191,6 +191,14 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
 
     let uptime = format_uptime(st.uptime_secs);
     let last_cmd = st.last_command.as_deref().unwrap_or("(none)");
+    let cap_str = match st.expansion_cap.as_ref() {
+        Some(cap) => cap
+            .name
+            .strip_prefix("Cap ")
+            .unwrap_or(&cap.name)
+            .to_string(),
+        None => "None".to_string(),
+    };
 
     let rows = [
         ("State:", state_str.to_string()),
@@ -198,13 +206,14 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
         ("Device:", dev_id),
         ("Uptime:", format!("{uptime}  v{}", st.daemon_version)),
         ("LastCmd:", truncate_str(last_cmd, 36)),
+        ("Cap:", truncate_str(&cap_str, 36)),
     ];
 
-    let mut y = 24;
+    let mut y = 22;
     for (k, v) in rows {
         let _ = Text::with_baseline(k, Point::new(8, y), label_style, Baseline::Top).draw(canvas);
         let _ = Text::with_baseline(&v, Point::new(64, y), val_style, Baseline::Top).draw(canvas);
-        y += 14;
+        y += 13;
     }
 
     if st.connection_state == ConnectionState::PendingApproval {
@@ -212,7 +221,7 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
             .status_message
             .as_deref()
             .unwrap_or("Run: openclaw devices approve");
-        draw_alert_box(canvas, 98, BADGE_PAIRING, "Approve on Gateway:", msg);
+        draw_alert_box(canvas, 102, BADGE_PAIRING, "Approve on Gateway:", msg);
     } else if let Some(ref msg) = st.status_message {
         let _ = Text::with_baseline(
             &truncate_str(msg, 58),
@@ -372,6 +381,11 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
         .as_ref()
         .map(|s| s.notify_chime_enabled)
         .unwrap_or(true);
+    let loc_on = state
+        .status
+        .as_ref()
+        .map(|s| s.location_enabled)
+        .unwrap_or(false);
 
     let start = state.caps_scroll;
     let end = (start + CAPS_VISIBLE_ROWS).min(total);
@@ -450,6 +464,15 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
                     ("[MUT]".to_string(), BADGE_PAIRING)
                 }
             }
+            8 => (
+                if loc_on {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if loc_on { BADGE_ONLINE } else { TEXT_MUTED },
+            ),
+            9 => ("[RUN]".to_string(), ACCENT_CYAN),
             _ => (String::new(), TEXT_MUTED),
         };
         let val_x = (DISPLAY_WIDTH as i32) - 10 - (val_text.len() as i32) * 6;

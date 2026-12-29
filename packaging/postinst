@@ -5,7 +5,7 @@ if ! id -u clawzero >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin clawzero
 fi
 
-for grp in video i2c input audio render; do
+for grp in video i2c input audio render gpio dialout; do
     if getent group "$grp" >/dev/null 2>&1; then
         usermod -a -G "$grp" clawzero || true
     fi

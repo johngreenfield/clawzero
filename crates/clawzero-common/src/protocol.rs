@@ -261,10 +261,11 @@ pub fn build_node_capabilities(
 pub fn build_node_capabilities_from_config(
     cfg: &ClawZeroConfig,
 ) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
-    build_node_capabilities_with_audio(
+    build_node_capabilities_full(
         &cfg.capabilities,
         cfg.audio_mic_enabled,
         cfg.audio_speaker_enabled,
+        cfg.location_enabled,
     )
 }
 
@@ -273,6 +274,16 @@ pub fn build_node_capabilities_with_audio(
     cfg: &CapabilityConfig,
     audio_mic_enabled: bool,
     audio_speaker_enabled: bool,
+) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
+    build_node_capabilities_full(cfg, audio_mic_enabled, audio_speaker_enabled, false)
+}
+
+/// Build dynamic `caps`, `commands`, and `permissions` including opt-in audio and location capabilities.
+pub fn build_node_capabilities_full(
+    cfg: &CapabilityConfig,
+    audio_mic_enabled: bool,
+    audio_speaker_enabled: bool,
+    location_enabled: bool,
 ) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
     let mut caps = Vec::new();
     let mut commands = Vec::new();
@@ -307,6 +318,14 @@ pub fn build_node_capabilities_with_audio(
         commands.push("audio.play".to_string());
     }
     permissions.insert("microphone".to_string(), audio_mic_enabled);
+
+    if location_enabled {
+        caps.push("location".to_string());
+        commands.push("location.get".to_string());
+        permissions.insert("location".to_string(), true);
+    } else {
+        permissions.insert("location".to_string(), false);
+    }
 
     (caps, commands, permissions)
 }
@@ -454,6 +473,15 @@ mod tests {
         assert!(cmds.iter().any(|c| c == "audio.record"));
         assert!(cmds.iter().any(|c| c == "audio.play"));
         assert_eq!(perms.get("microphone"), Some(&true));
+        assert!(!caps.iter().any(|c| c == "location"));
+        assert!(!cmds.iter().any(|c| c == "location.get"));
+        assert_eq!(perms.get("location"), Some(&false));
+
+        // Location enabled
+        let (caps, cmds, perms) = build_node_capabilities_full(&base, false, false, true);
+        assert!(caps.iter().any(|c| c == "location"));
+        assert!(cmds.iter().any(|c| c == "location.get"));
+        assert_eq!(perms.get("location"), Some(&true));
     }
 
     #[test]

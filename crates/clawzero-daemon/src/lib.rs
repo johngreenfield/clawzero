@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod camera;
 pub mod discovery;
+pub mod expansion;
 pub mod gateway;
 pub mod notifications;
 pub mod telemetry;
@@ -13,8 +14,8 @@ use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
-    Capability, ConnectionState, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
-    NotificationEntry, MAX_IPC_LINE_BYTES,
+    Capability, ConnectionState, ExpansionCapInfo, IpcEndpoint, IpcRequest, IpcResponse,
+    NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
@@ -24,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 use crate::audio::{select_notification_chime, AudioEngine};
+use crate::expansion::ExpansionManager;
 use crate::gateway::GatewayCommand;
 use crate::notifications::{
     now_unix_secs, NotificationEvent, NotificationStore, SanitizedNotification,
@@ -44,6 +46,8 @@ pub struct DaemonState {
     notifications: NotificationStore,
     notification_tx: broadcast::Sender<NotificationEvent>,
     audio: AudioEngine,
+    expansion: ExpansionManager,
+    expansion_cap: Option<ExpansionCapInfo>,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
 }
 
@@ -69,6 +73,8 @@ impl DaemonState {
             notifications: NotificationStore::new(),
             notification_tx,
             audio: AudioEngine::new(),
+            expansion: ExpansionManager::new(),
+            expansion_cap: None,
             gateway_tx: None,
         })
     }
@@ -76,6 +82,21 @@ impl DaemonState {
     /// Return a cloneable handle to the shared ALSA [`AudioEngine`] (mutex-guarded).
     pub fn audio_engine(&self) -> AudioEngine {
         self.audio.clone()
+    }
+
+    /// Return a cloneable handle to the shared [`ExpansionManager`] (mutex-guarded).
+    pub fn expansion_manager(&self) -> ExpansionManager {
+        self.expansion.clone()
+    }
+
+    /// Return the most recently probed expansion cap info, if any.
+    pub fn expansion_cap(&self) -> Option<ExpansionCapInfo> {
+        self.expansion_cap.clone()
+    }
+
+    /// Update the cached expansion cap probe result.
+    pub fn set_expansion_cap(&mut self, cap: Option<ExpansionCapInfo>) {
+        self.expansion_cap = cap;
     }
 
     /// Attach a channel for sending live control commands to the Gateway WS loop.
@@ -106,6 +127,8 @@ impl DaemonState {
             audio_speaker_enabled: self.config.audio_speaker_enabled,
             notify_chime_enabled: self.config.notify_chime_enabled,
             audio_device: self.config.audio_device.clone(),
+            location_enabled: self.config.location_enabled,
+            expansion_cap: self.expansion_cap.clone(),
             battery_percent: telemetry::read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
@@ -268,6 +291,10 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 Capability::Chime => {
                     // Toggling notify_chime does not alter advertised Gateway commands.
                     guard.config.notify_chime_enabled = enabled;
+                }
+                Capability::Location => {
+                    advertised_changed = guard.config.location_enabled != enabled;
+                    guard.config.location_enabled = enabled;
                 }
             }
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
@@ -487,6 +514,12 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 notifications: Vec::new(),
                 unread_count: 0,
             }
+        }
+        IpcRequest::ProbeExpansion => {
+            let mgr = state.lock().await.expansion_manager();
+            let cap = mgr.probe_expansion_caps().await;
+            state.lock().await.set_expansion_cap(cap.clone());
+            IpcResponse::ExpansionProbe { expansion_cap: cap }
         }
     }
 }

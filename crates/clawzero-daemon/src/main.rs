@@ -70,6 +70,14 @@ async fn main() {
         run_notification_chime_loop(chime_state, chime_shutdown).await;
     });
 
+    // Non-blocking startup expansion cap probe (never delays IPC or Gateway startup).
+    let probe_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mgr = probe_state.lock().await.expansion_manager();
+        let cap = mgr.probe_expansion_caps().await;
+        probe_state.lock().await.set_expansion_cap(cap);
+    });
+
     if let Err(err) = server.serve(shutdown_rx).await {
         eprintln!("clawzero-daemon: server error: {err}");
         std::process::exit(1);

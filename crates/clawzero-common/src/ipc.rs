@@ -93,6 +93,20 @@ pub enum Capability {
     Mic,
     Speaker,
     Chime,
+    Location,
+}
+
+/// Detected Cardputer Zero EXT.CAP expansion hardware (e.g., Cap LoRa-1262 with ATGM336H-6N GNSS).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpansionCapInfo {
+    pub id: String,
+    pub name: String,
+    pub gnss_present: bool,
+    pub i2c_expander_0x43: bool,
+    pub uart_device: String,
+    /// UTC Unix timestamp in seconds when the expansion cap was probed.
+    pub probed_at: u64,
 }
 
 /// Connection lifecycle state between `clawzero-daemon` and the OpenClaw Gateway.
@@ -164,6 +178,10 @@ pub struct NodeStatus {
     pub notify_chime_enabled: bool,
     #[serde(default = "default_audio_device")]
     pub audio_device: String,
+    #[serde(default)]
+    pub location_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion_cap: Option<ExpansionCapInfo>,
     pub battery_percent: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_command: Option<String>,
@@ -190,6 +208,8 @@ impl Default for NodeStatus {
             audio_speaker_enabled: false,
             notify_chime_enabled: true,
             audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
+            location_enabled: false,
+            expansion_cap: None,
             battery_percent: None,
             last_command: None,
             last_command_at: None,
@@ -257,6 +277,7 @@ pub enum IpcRequest {
         id: u64,
     },
     ClearNotifications,
+    ProbeExpansion,
 }
 
 impl std::fmt::Debug for IpcRequest {
@@ -310,6 +331,7 @@ impl std::fmt::Debug for IpcRequest {
                 .field("id", id)
                 .finish(),
             Self::ClearNotifications => write!(f, "ClearNotifications"),
+            Self::ProbeExpansion => write!(f, "ProbeExpansion"),
         }
     }
 }
@@ -326,6 +348,9 @@ pub enum IpcResponse {
     Notifications {
         notifications: Vec<NotificationEntry>,
         unread_count: usize,
+    },
+    ExpansionProbe {
+        expansion_cap: Option<ExpansionCapInfo>,
     },
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]

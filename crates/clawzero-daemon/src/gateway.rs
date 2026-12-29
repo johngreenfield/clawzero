@@ -893,6 +893,9 @@ async fn dispatch_node_invoke(
         audio_speaker_enabled,
         audio_device,
         audio_engine,
+        location_enabled,
+        expansion_manager,
+        expansion_cap,
     ) = {
         let mut guard = state.lock().await;
         guard.record_last_command(req.command.clone());
@@ -909,6 +912,9 @@ async fn dispatch_node_invoke(
             cfg.audio_speaker_enabled,
             cfg.audio_device.clone(),
             guard.audio_engine(),
+            cfg.location_enabled,
+            guard.expansion_manager(),
+            guard.expansion_cap(),
         )
     };
 
@@ -934,8 +940,9 @@ async fn dispatch_node_invoke(
                     "device.info is disabled by user configuration".to_string(),
                 );
             }
-            let work = timeout(invoke_timeout, async {
-                let info = collect_device_info();
+            let work = timeout(invoke_timeout, async move {
+                let mut info = collect_device_info();
+                info.expansion_cap = expansion_cap;
                 serde_json::to_string(&info)
             })
             .await;
@@ -949,7 +956,8 @@ async fn dispatch_node_invoke(
                 );
             }
             let work = timeout(invoke_timeout, async move {
-                let status = collect_device_status(&hardware);
+                let mut status = collect_device_status(&hardware);
+                status.expansion_cap = expansion_cap;
                 serde_json::to_string(&status)
             })
             .await;
@@ -1058,6 +1066,25 @@ async fn dispatch_node_invoke(
                         );
                         make_err(err.code(), err.message().to_string())
                     }
+                }
+            }
+        }
+        "location.get" => {
+            if !location_enabled {
+                make_err(
+                    "LOCATION_DISABLED",
+                    "location.get is disabled by user configuration".to_string(),
+                )
+            } else {
+                match expansion_manager
+                    .get_location(req.params_json.as_deref())
+                    .await
+                {
+                    Ok(payload) => {
+                        let work = Ok(serde_json::to_string(&payload));
+                        encode_bounded_invoke_result(req, work)
+                    }
+                    Err(err) => make_err(err.code(), err.message().to_string()),
                 }
             }
         }

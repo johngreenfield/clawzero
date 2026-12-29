@@ -6,8 +6,8 @@ use tokio::time::timeout;
 use crate::config::CameraResolution;
 use crate::error::ClawZeroError;
 use crate::ipc::{
-    Capability, DiscoveredGateway, IpcEndpoint, IpcRequest, IpcResponse, NodeStatus,
-    NotificationEntry, MAX_IPC_LINE_BYTES,
+    Capability, DiscoveredGateway, ExpansionCapInfo, IpcEndpoint, IpcRequest, IpcResponse,
+    NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -251,6 +251,20 @@ impl IpcClient {
             }
             other => Err(ClawZeroError::Ipc(format!(
                 "unexpected response to clear_notifications: {other:?}"
+            ))),
+        }
+    }
+
+    /// Probe the Cardputer Zero EXT.CAP slot (non-destructive 5V rail + optional I2C 0x43 + NMEA UART).
+    pub async fn probe_expansion(&self) -> Result<Option<ExpansionCapInfo>, ClawZeroError> {
+        let client = self.clone().with_timeout(Duration::from_secs(8));
+        match client.request(&IpcRequest::ProbeExpansion).await? {
+            IpcResponse::ExpansionProbe { expansion_cap } => Ok(expansion_cap),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to probe_expansion: {other:?}"
             ))),
         }
     }
