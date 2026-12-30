@@ -233,6 +233,51 @@ pub struct NodeInvokeError {
     pub message: Option<String>,
 }
 
+/// Outgoing `method: "node.event"` params (`NodeEventParamsSchema`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeEventParams {
+    pub event: String,
+    #[serde(rename = "payloadJSON", skip_serializing_if = "Option::is_none")]
+    pub payload_json: Option<String>,
+}
+
+/// Build a `node.event` WS request frame for `chat.subscribe`.
+pub fn build_chat_subscribe_frame(id: impl Into<String>, session_key: &str) -> GatewayFrame {
+    let payload_json = serde_json::json!({ "sessionKey": session_key }).to_string();
+    GatewayFrame::Req(RequestFrame {
+        id: id.into(),
+        method: "node.event".to_string(),
+        params: serde_json::to_value(NodeEventParams {
+            event: "chat.subscribe".to_string(),
+            payload_json: Some(payload_json),
+        })
+        .ok(),
+    })
+}
+
+/// Build a `node.event` WS request frame for `agent.request`.
+pub fn build_agent_request_frame(
+    id: impl Into<String>,
+    session_key: &str,
+    message: &str,
+) -> GatewayFrame {
+    let payload_json = serde_json::json!({
+        "sessionKey": session_key,
+        "message": message,
+    })
+    .to_string();
+    GatewayFrame::Req(RequestFrame {
+        id: id.into(),
+        method: "node.event".to_string(),
+        params: serde_json::to_value(NodeEventParams {
+            event: "agent.request".to_string(),
+            payload_json: Some(payload_json),
+        })
+        .ok(),
+    })
+}
+
 /// Outgoing `method: "node.invoke.result"` params (`NodeInvokeResultParamsSchema`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -553,5 +598,29 @@ mod tests {
             retry_after_ms: None,
         };
         assert_eq!(detect_pairing_required(&other_err), None);
+    }
+
+    #[test]
+    fn encodes_chat_subscribe_and_agent_request_node_event_frames() {
+        let sub = build_chat_subscribe_frame("sub-1", "node-abc123");
+        let sub_val = serde_json::to_value(&sub).expect("serialize chat.subscribe");
+        assert_eq!(sub_val["type"], "req");
+        assert_eq!(sub_val["id"], "sub-1");
+        assert_eq!(sub_val["method"], "node.event");
+        assert_eq!(sub_val["params"]["event"], "chat.subscribe");
+        let sub_payload: serde_json::Value =
+            serde_json::from_str(sub_val["params"]["payloadJSON"].as_str().unwrap()).unwrap();
+        assert_eq!(sub_payload["sessionKey"], "node-abc123");
+
+        let req = build_agent_request_frame("req-2", "node-abc123", "Hello OpenClaw");
+        let req_val = serde_json::to_value(&req).expect("serialize agent.request");
+        assert_eq!(req_val["type"], "req");
+        assert_eq!(req_val["id"], "req-2");
+        assert_eq!(req_val["method"], "node.event");
+        assert_eq!(req_val["params"]["event"], "agent.request");
+        let req_payload: serde_json::Value =
+            serde_json::from_str(req_val["params"]["payloadJSON"].as_str().unwrap()).unwrap();
+        assert_eq!(req_payload["sessionKey"], "node-abc123");
+        assert_eq!(req_payload["message"], "Hello OpenClaw");
     }
 }

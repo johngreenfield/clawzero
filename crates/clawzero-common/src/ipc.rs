@@ -240,6 +240,8 @@ pub struct NodeStatus {
     pub last_command_at: Option<u64>,
     #[serde(default)]
     pub unread_notifications: usize,
+    #[serde(default)]
+    pub awaiting_reply: bool,
 }
 
 impl Default for NodeStatus {
@@ -273,6 +275,7 @@ impl Default for NodeStatus {
             last_command: None,
             last_command_at: None,
             unread_notifications: 0,
+            awaiting_reply: false,
         }
     }
 }
@@ -358,6 +361,9 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include: Option<Vec<String>>,
     },
+    SendPrompt {
+        message: String,
+    },
 }
 
 impl std::fmt::Debug for IpcRequest {
@@ -437,6 +443,10 @@ impl std::fmt::Debug for IpcRequest {
                 .debug_struct("ReadSensors")
                 .field("include", include)
                 .finish(),
+            Self::SendPrompt { message } => f
+                .debug_struct("SendPrompt")
+                .field("message_len", &message.len())
+                .finish(),
         }
     }
 }
@@ -463,6 +473,10 @@ pub enum IpcResponse {
     },
     Sensors {
         payload: serde_json::Value,
+    },
+    PromptSent {
+        id: u64,
+        session_key: String,
     },
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]

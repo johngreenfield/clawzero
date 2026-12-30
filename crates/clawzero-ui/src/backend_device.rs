@@ -571,6 +571,20 @@ pub async fn run_device(client: IpcClient) {
                             Err(err) => app.set_toast(format!("Clear failed: {err}")),
                         }
                     }
+                    UiAction::SendPrompt { message } => {
+                        match action_client.send_prompt(message).await {
+                            Ok(_) => {
+                                app.set_toast("Prompt sent");
+                                if let Ok(list) = action_client.list_notifications().await {
+                                    app.apply_notifications(list);
+                                }
+                                if let Ok(st) = action_client.status().await {
+                                    app.apply_status(st);
+                                }
+                            }
+                            Err(err) => app.set_toast(format!("Send failed: {err}")),
+                        }
+                    }
                     UiAction::ProbeExpansion => {
                         let probe_client = action_client.clone();
                         let tx = status_tx.clone();

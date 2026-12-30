@@ -31,8 +31,11 @@ pub const QMP6988_I2C_ADDR: u8 = 0x70;
 /// Expected QMP6988 chip ID at register `0xD1`.
 pub const QMP6988_CHIP_ID: u8 = 0x5C;
 
-/// Settling delay after enabling `grove_5v_out=1` and `grove_fun=1`.
-const GROVE_POWER_SETTLE_DELAY: Duration = Duration::from_millis(150);
+/// Settling delay after enabling `grove_5v_out=1` and `grove_fun=1` (cold power-up).
+pub const GROVE_POWER_SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+/// Short delay before a single cold-start retry if the initial Grove read returns `None`.
+pub const GROVE_COLD_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// 3-axis vector reading (`x`, `y`, `z`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -639,6 +642,23 @@ fn read_qmp6988_linux(file: &mut fs::File) -> Option<(f64, f64)> {
     Some(cal.compensate(&raw))
 }
 
+/// Execute a Grove sensor read with a single cold-start retry if the first read returns `None`.
+pub fn read_grove_with_cold_retry<F>(
+    retry_delay: Duration,
+    mut read_once: F,
+) -> Option<GroveReading>
+where
+    F: FnMut() -> Option<GroveReading>,
+{
+    if let Some(reading) = read_once() {
+        return Some(reading);
+    }
+    if !retry_delay.is_zero() {
+        std::thread::sleep(retry_delay);
+    }
+    read_once()
+}
+
 #[cfg(target_os = "linux")]
 async fn read_grove_hw() -> Option<GroveReading> {
     tokio::task::spawn_blocking(|| {
@@ -655,9 +675,11 @@ async fn read_grove_hw() -> Option<GroveReading> {
             .open(DEFAULT_GROVE_I2C_BUS_PATH)
             .ok()?;
 
-        let sht30 = read_sht30_linux(&mut file);
-        let qmp6988 = read_qmp6988_linux(&mut file);
-        build_grove_reading(sht30, qmp6988)
+        read_grove_with_cold_retry(GROVE_COLD_RETRY_DELAY, || {
+            let sht30 = read_sht30_linux(&mut file);
+            let qmp6988 = read_qmp6988_linux(&mut file);
+            build_grove_reading(sht30, qmp6988)
+        })
     })
     .await
     .ok()
@@ -668,6 +690,7 @@ async fn read_grove_hw() -> Option<GroveReading> {
 async fn read_grove_hw() -> Option<GroveReading> {
     let _ = (
         GROVE_POWER_SETTLE_DELAY,
+        GROVE_COLD_RETRY_DELAY,
         DEFAULT_GROVE_5V_BRIGHTNESS_PATH,
         DEFAULT_GROVE_FUN_BRIGHTNESS_PATH,
         SHT30_I2C_ADDR,
@@ -842,5 +865,34 @@ mod tests {
         assert!(!grove_only.imu && grove_only.grove);
 
         assert!(parse_sensors_read_params(Some(r#"{"include":["lidar"]}"#)).is_err());
+    }
+
+    #[test]
+    fn grove_cold_settle_constants_and_single_retry_behavior() {
+        assert_eq!(GROVE_POWER_SETTLE_DELAY, Duration::from_millis(250));
+        assert_eq!(GROVE_COLD_RETRY_DELAY, Duration::from_millis(100));
+
+        // First read returns None (cold power-up), second read succeeds
+        let mut attempts = 0usize;
+        let recovered = read_grove_with_cold_retry(Duration::ZERO, || {
+            attempts += 1;
+            if attempts == 1 {
+                None
+            } else {
+                build_grove_reading(Some((24.5, 48.0)), Some((1013.2, 24.4)))
+            }
+        });
+        assert_eq!(attempts, 2);
+        let reading = recovered.expect("recovered on retry");
+        assert_eq!(reading.device, "Unit ENV III");
+
+        // When first read succeeds, no retry is performed
+        let mut fast_attempts = 0usize;
+        let immediate = read_grove_with_cold_retry(Duration::ZERO, || {
+            fast_attempts += 1;
+            build_grove_reading(Some((23.0, 50.0)), None)
+        });
+        assert_eq!(fast_attempts, 1);
+        assert_eq!(immediate.unwrap().device, "SHT30");
     }
 }

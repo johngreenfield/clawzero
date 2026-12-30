@@ -95,6 +95,9 @@ pub enum UiAction {
         id: u64,
     },
     ClearNotifications,
+    SendPrompt {
+        message: String,
+    },
     ProbeExpansion,
     ProbeGrove,
     SwitchProfile {
@@ -135,6 +138,10 @@ pub enum ConnectModal {
         /// `false` = Disconnect only, `true` = Forget & Unpair.
         forget_selected: bool,
     },
+    PromptCompose {
+        buffer: String,
+        error: Option<String>,
+    },
 }
 
 /// Connect screen menu items.
@@ -165,6 +172,7 @@ pub const CAPS_MENU_ITEMS: &[&str] = &[
 const MAX_URL_INPUT_LEN: usize = 128;
 const MAX_QR_PASTE_LEN: usize = 1024;
 const MAX_TOKEN_INPUT_LEN: usize = 128;
+pub const MAX_PROMPT_INPUT_LEN: usize = 240;
 
 /// Pure UI state machine shared across both desktop simulator and Cardputer Zero framebuffer.
 #[derive(Debug, Clone)]
@@ -343,6 +351,7 @@ impl AppState {
             ConnectModal::ManualUrl { .. }
                 | ConnectModal::QrPaste { .. }
                 | ConnectModal::ConfirmMdns { .. }
+                | ConnectModal::PromptCompose { .. }
         )
     }
 
@@ -506,6 +515,14 @@ impl AppState {
                 } else {
                     UiAction::None
                 }
+            }
+            UiEvent::Char('p' | 'P') if self.screen == Screen::Messages => {
+                self.modal = ConnectModal::PromptCompose {
+                    buffer: String::new(),
+                    error: None,
+                };
+                self.toast = None;
+                UiAction::None
             }
             UiEvent::Char(_) => UiAction::None,
         }
@@ -880,6 +897,36 @@ impl AppState {
                         "Disconnected from gateway".to_string()
                     });
                     UiAction::Disconnect { forget }
+                }
+                _ => UiAction::None,
+            },
+            ConnectModal::PromptCompose { buffer, error } => match ev {
+                UiEvent::Back => {
+                    self.modal = ConnectModal::None;
+                    UiAction::None
+                }
+                UiEvent::Backspace => {
+                    buffer.pop();
+                    *error = None;
+                    UiAction::None
+                }
+                UiEvent::Char(ch)
+                    if !ch.is_control() && buffer.chars().count() < MAX_PROMPT_INPUT_LEN =>
+                {
+                    buffer.push(ch);
+                    *error = None;
+                    UiAction::None
+                }
+                UiEvent::Select => {
+                    let trimmed = buffer.trim().to_string();
+                    if trimmed.is_empty() {
+                        *error = Some("Enter a message first".to_string());
+                        UiAction::None
+                    } else {
+                        self.modal = ConnectModal::None;
+                        self.toast = Some("Sending prompt...".to_string());
+                        UiAction::SendPrompt { message: trimmed }
+                    }
                 }
                 _ => UiAction::None,
             },
@@ -1413,5 +1460,41 @@ mod tests {
             app.handle_event(UiEvent::Select),
             UiAction::SwitchProfile { index: 1 }
         );
+    }
+
+    #[test]
+    fn messages_prompt_compose_modal_respects_text_input_guard_and_submits() {
+        let mut app = AppState::new();
+        app.screen = Screen::Messages;
+
+        // Press 'p' on 4:Msgs -> opens PromptCompose modal
+        assert_eq!(app.handle_event(UiEvent::Char('p')), UiAction::None);
+        assert!(app.is_text_input_active());
+        assert!(matches!(app.modal, ConnectModal::PromptCompose { .. }));
+
+        // All bare navigation/shortcut keys must type literally (no tab switch, no help overlay)
+        for ch in "14zcfxh?p".chars() {
+            assert_eq!(app.handle_event(UiEvent::Char(ch)), UiAction::None);
+        }
+        assert_eq!(app.screen, Screen::Messages);
+        assert!(!app.show_help);
+
+        // Backspace deletes last char
+        assert_eq!(app.handle_event(UiEvent::Backspace), UiAction::None);
+
+        // Enter submits SendPrompt and closes modal
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SendPrompt {
+                message: "14zcfxh?".to_string()
+            }
+        );
+        assert_eq!(app.modal, ConnectModal::None);
+
+        // Re-open and cancel with ESC -> closes modal WITHOUT quitting
+        app.handle_event(UiEvent::Char('P'));
+        assert!(app.is_text_input_active());
+        assert_eq!(app.handle_event(UiEvent::Back), UiAction::None);
+        assert_eq!(app.modal, ConnectModal::None);
     }
 }

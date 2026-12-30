@@ -31,6 +31,14 @@ pub const MAX_TITLE_CHARS: usize = 120;
 /// Maximum sanitized notification body length in Unicode scalar values.
 pub const MAX_BODY_CHARS: usize = 1024;
 
+/// Maximum sanitized prompt / chat reply length in Unicode scalar values.
+pub const MAX_PROMPT_CHARS: usize = 2000;
+
+/// Sanitize and clamp multi-line prompt or chat reply text to `max_chars`.
+pub fn sanitize_chat_text(input: &str, max_chars: usize) -> String {
+    sanitize_multiline(input, max_chars)
+}
+
 /// Raw JSON parameters accepted by OpenClaw's `system.notify` node command.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -288,6 +296,34 @@ impl NotificationStore {
             let _ = fs::remove_file(&tmp_path);
         }
         write_result
+    }
+
+    /// Push an outgoing prompt message to the front (`read: true`, `direction: Outgoing`).
+    pub fn push_outgoing(
+        &mut self,
+        title: String,
+        body: String,
+        timestamp_secs: u64,
+    ) -> NotificationEntry {
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+
+        let entry = NotificationEntry {
+            id,
+            title,
+            body,
+            priority: NotificationPriority::Active,
+            delivery: NotificationDelivery::Auto,
+            timestamp_secs,
+            read: true,
+            direction: MessageDirection::Outgoing,
+        };
+
+        if self.entries.len() >= MAX_NOTIFICATIONS {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(entry.clone());
+        entry
     }
 
     /// Push a sanitized notification to the front, evicting the oldest entry if full.

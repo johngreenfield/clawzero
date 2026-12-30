@@ -322,6 +322,28 @@ async fn main() {
                     }
                 }
             }
+            "--send" => {
+                if args.len() < 3 {
+                    eprintln!("Usage: clawzero-ui --send <MESSAGE>");
+                    std::process::exit(2);
+                }
+                let message = args[2..].join(" ");
+                match client.send_prompt(message).await {
+                    Ok((id, session_key)) => {
+                        let out = serde_json::json!({
+                            "ok": true,
+                            "id": id,
+                            "session_key": session_key,
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC send_prompt failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--disconnect" => {
                 let forget = args.iter().any(|a| a == "--forget");
                 match client.disconnect(forget).await {
@@ -345,7 +367,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --read-sensors, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --read-sensors, --send, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
                 );
                 std::process::exit(2);
             }

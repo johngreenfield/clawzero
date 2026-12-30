@@ -365,6 +365,20 @@ impl IpcClient {
             ))),
         }
     }
+
+    /// Send an outgoing two-way text prompt to OpenClaw (`node.event` -> `agent.request`).
+    pub async fn send_prompt(&self, message: String) -> Result<(u64, String), ClawZeroError> {
+        let client = self.clone().with_timeout(Duration::from_secs(15));
+        match client.request(&IpcRequest::SendPrompt { message }).await? {
+            IpcResponse::PromptSent { id, session_key } => Ok((id, session_key)),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to send_prompt: {other:?}"
+            ))),
+        }
+    }
 }
 
 async fn exchange_json_line<S>(stream: S, req: &IpcRequest) -> Result<IpcResponse, ClawZeroError>

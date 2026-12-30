@@ -1,6 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clawzero_common::ipc::{ConnectionState, DiscoveredGateway, NotificationPriority};
+use clawzero_common::ipc::{
+    ConnectionState, DiscoveredGateway, MessageDirection, NotificationPriority,
+};
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
     mono_font::{
@@ -15,7 +17,8 @@ use embedded_graphics::{
 
 use crate::app::{
     wrap_text, AppState, ConnectModal, Screen, CAPS_MENU_ITEMS, CAPS_VISIBLE_ROWS,
-    CONNECT_MENU_ITEMS, DETAIL_BODY_MAX_COLS, DETAIL_BODY_VISIBLE_LINES, MSGS_VISIBLE_ROWS,
+    CONNECT_MENU_ITEMS, DETAIL_BODY_MAX_COLS, DETAIL_BODY_VISIBLE_LINES, MAX_PROMPT_INPUT_LEN,
+    MSGS_VISIBLE_ROWS,
 };
 use crate::surface::Canvas;
 
@@ -381,6 +384,7 @@ fn draw_connect_screen(state: &AppState, canvas: &mut Canvas) {
         ConnectModal::ConfirmDisconnect { forget_selected } => {
             draw_disconnect_modal(canvas, *forget_selected);
         }
+        ConnectModal::PromptCompose { .. } => {}
     }
 }
 
@@ -997,6 +1001,21 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
         format!("Messages ({})", state.notifications.len())
     };
     let _ = Text::with_baseline(&header, Point::new(8, 22), hdr_style, Baseline::Top).draw(canvas);
+    let awaiting = state
+        .status
+        .as_ref()
+        .map(|s| s.awaiting_reply)
+        .unwrap_or(false);
+    if awaiting {
+        let think_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
+        let _ = Text::with_baseline(
+            "Thinking...",
+            Point::new(196, 24),
+            think_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    }
     if !state.notifications.is_empty() {
         let _ = Text::with_baseline(
             "[Del:Clear]",
@@ -1012,70 +1031,173 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
             canvas,
             52,
             BORDER_COLOR,
-            "No notifications yet",
-            "Gateway system.notify messages appear here.",
+            "No messages yet",
+            "Press P to prompt OpenClaw, or await alerts.",
         );
-        return;
+    } else {
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let start = state.msgs_scroll;
+        let end = (start + MSGS_VISIBLE_ROWS).min(state.notifications.len());
+        for (row_idx, idx) in (start..end).enumerate() {
+            let entry = &state.notifications[idx];
+            let y = 36 + (row_idx as i32) * 23;
+            let selected = idx == state.msgs_index;
+            if selected {
+                let _ = Rectangle::new(Point::new(6, y - 1), Size::new(DISPLAY_WIDTH - 12, 20))
+                    .into_styled(PrimitiveStyle::with_fill(SEL_BG))
+                    .draw(canvas);
+            }
+
+            let is_outgoing = entry.direction == MessageDirection::Outgoing;
+            if is_outgoing {
+                let out_style = MonoTextStyle::new(&FONT_6X10, BADGE_ONLINE);
+                let _ = Text::with_baseline(">", Point::new(10, y + 4), out_style, Baseline::Top)
+                    .draw(canvas);
+            } else {
+                // Unread marker (*)
+                if !entry.read {
+                    let unread_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+                    let _ = Text::with_baseline(
+                        "*",
+                        Point::new(10, y + 4),
+                        unread_style,
+                        Baseline::Top,
+                    )
+                    .draw(canvas);
+                }
+
+                // Priority marker (! for timeSensitive, - for passive)
+                let (prio_ch, prio_color) = match entry.priority {
+                    NotificationPriority::TimeSensitive => ("!", BADGE_OFFLINE),
+                    NotificationPriority::Passive => ("-", TEXT_MUTED),
+                    NotificationPriority::Active => (" ", TEXT_MUTED),
+                };
+                if prio_ch != " " {
+                    let p_style = MonoTextStyle::new(&FONT_6X10, prio_color);
+                    let _ =
+                        Text::with_baseline(prio_ch, Point::new(18, y + 4), p_style, Baseline::Top)
+                            .draw(canvas);
+                }
+            }
+
+            let row_label = if is_outgoing {
+                let preview = entry.body.replace('\n', " ");
+                format!("You: {preview}")
+            } else if entry.title == "OpenClaw" && !entry.body.is_empty() {
+                let preview = entry.body.replace('\n', " ");
+                format!("OpenClaw: {preview}")
+            } else {
+                entry.title.clone()
+            };
+
+            let title_color = if selected {
+                ACCENT_CYAN
+            } else if is_outgoing || !entry.read {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            };
+            let title_style = MonoTextStyle::new(&FONT_6X10, title_color);
+            let _ = Text::with_baseline(
+                &truncate_str(&row_label, 38),
+                Point::new(28, y + 4),
+                title_style,
+                Baseline::Top,
+            )
+            .draw(canvas);
+
+            // Compact age right-aligned
+            let age = format_age(now_secs, entry.timestamp_secs);
+            let age_x = (DISPLAY_WIDTH as i32) - 10 - (age.len() as i32) * 5;
+            let _ = Text::with_baseline(&age, Point::new(age_x, y + 6), small_style, Baseline::Top)
+                .draw(canvas);
+        }
     }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    if let ConnectModal::PromptCompose {
+        ref buffer,
+        ref error,
+    } = state.modal
+    {
+        draw_prompt_compose_modal(canvas, buffer, error.as_deref());
+    }
+}
 
-    let start = state.msgs_scroll;
-    let end = (start + MSGS_VISIBLE_ROWS).min(state.notifications.len());
-    for (row_idx, idx) in (start..end).enumerate() {
-        let entry = &state.notifications[idx];
-        let y = 36 + (row_idx as i32) * 23;
-        let selected = idx == state.msgs_index;
-        if selected {
-            let _ = Rectangle::new(Point::new(6, y - 1), Size::new(DISPLAY_WIDTH - 12, 20))
-                .into_styled(PrimitiveStyle::with_fill(SEL_BG))
-                .draw(canvas);
-        }
+fn draw_prompt_compose_modal(canvas: &mut Canvas, buffer: &str, error: Option<&str>) {
+    let rect = Rectangle::new(Point::new(12, 26), Size::new(DISPLAY_WIDTH - 24, 118));
+    let box_style = PrimitiveStyleBuilder::new()
+        .fill_color(PANEL_BG)
+        .stroke_color(ACCENT_CYAN)
+        .stroke_width(1)
+        .build();
+    let _ = rect.into_styled(box_style).draw(canvas);
 
-        // Unread marker (*)
-        if !entry.read {
-            let unread_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
-            let _ = Text::with_baseline("*", Point::new(10, y + 4), unread_style, Baseline::Top)
-                .draw(canvas);
-        }
+    let title_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+    let count_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
+    let _ = Text::with_baseline(
+        "Prompt OpenClaw",
+        Point::new(20, 32),
+        title_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+    let count_txt = format!("{}/{}", buffer.chars().count(), MAX_PROMPT_INPUT_LEN);
+    let count_x = (DISPLAY_WIDTH as i32) - 20 - (count_txt.len() as i32) * 5;
+    let _ = Text::with_baseline(
+        &count_txt,
+        Point::new(count_x, 34),
+        count_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
 
-        // Priority marker (! for timeSensitive, - for passive)
-        let (prio_ch, prio_color) = match entry.priority {
-            NotificationPriority::TimeSensitive => ("!", BADGE_OFFLINE),
-            NotificationPriority::Passive => ("-", TEXT_MUTED),
-            NotificationPriority::Active => (" ", TEXT_MUTED),
-        };
-        if prio_ch != " " {
-            let p_style = MonoTextStyle::new(&FONT_6X10, prio_color);
-            let _ = Text::with_baseline(prio_ch, Point::new(18, y + 4), p_style, Baseline::Top)
-                .draw(canvas);
-        }
-
-        // Title (truncated to fit before right-aligned age)
-        let title_color = if selected {
-            ACCENT_CYAN
-        } else if !entry.read {
-            TEXT_PRIMARY
-        } else {
-            TEXT_MUTED
-        };
-        let title_style = MonoTextStyle::new(&FONT_6X10, title_color);
-        let _ = Text::with_baseline(
-            &truncate_str(&entry.title, 38),
-            Point::new(28, y + 4),
-            title_style,
-            Baseline::Top,
+    let input_rect = Rectangle::new(Point::new(20, 46), Size::new(DISPLAY_WIDTH - 40, 68));
+    let _ = input_rect
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .fill_color(BG_COLOR)
+                .stroke_color(BORDER_COLOR)
+                .stroke_width(1)
+                .build(),
         )
         .draw(canvas);
 
-        // Compact age right-aligned
-        let age = format_age(now_secs, entry.timestamp_secs);
-        let age_x = (DISPLAY_WIDTH as i32) - 10 - (age.len() as i32) * 5;
-        let _ = Text::with_baseline(&age, Point::new(age_x, y + 6), small_style, Baseline::Top)
-            .draw(canvas);
+    let with_cursor = format!("{buffer}_");
+    let wrapped = wrap_text(&with_cursor, 52);
+    let visible_lines = 6usize;
+    let skip = wrapped.len().saturating_sub(visible_lines);
+    let input_style = MonoTextStyle::new(&FONT_5X8, TEXT_PRIMARY);
+    for (i, line) in wrapped.iter().skip(skip).take(visible_lines).enumerate() {
+        let _ = Text::with_baseline(
+            line,
+            Point::new(24, 50 + (i as i32) * 10),
+            input_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    }
+
+    if let Some(err) = error {
+        let err_style = MonoTextStyle::new(&FONT_5X8, BADGE_OFFLINE);
+        let _ = Text::with_baseline(
+            &truncate_str(err, 54),
+            Point::new(20, 120),
+            err_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else {
+        let _ = Text::with_baseline(
+            "Enter: Send   Bksp: Delete   ESC: Cancel",
+            Point::new(20, 120),
+            count_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
     }
 }
 
@@ -1102,10 +1224,14 @@ fn draw_message_detail(
     }
 
     let meta_y = 22 + (title_shown as i32) * 11 + 2;
-    let (prio_tag, prio_color) = match entry.priority {
-        NotificationPriority::TimeSensitive => ("[URGENT]", BADGE_OFFLINE),
-        NotificationPriority::Active => ("[ACTIVE]", BADGE_ONLINE),
-        NotificationPriority::Passive => ("[PASSIVE]", TEXT_MUTED),
+    let (prio_tag, prio_color) = if entry.direction == MessageDirection::Outgoing {
+        ("[SENT]", ACCENT_CYAN)
+    } else {
+        match entry.priority {
+            NotificationPriority::TimeSensitive => ("[URGENT]", BADGE_OFFLINE),
+            NotificationPriority::Active => ("[ACTIVE]", BADGE_ONLINE),
+            NotificationPriority::Passive => ("[PASSIVE]", TEXT_MUTED),
+        }
     };
     let _ = Text::with_baseline(
         prio_tag,
@@ -1199,7 +1325,7 @@ fn draw_alert_box(canvas: &mut Canvas, y: i32, border: Rgb565, title: &str, body
 }
 
 fn draw_help_overlay(canvas: &mut Canvas) {
-    let rect = Rectangle::new(Point::new(14, 22), Size::new(DISPLAY_WIDTH - 28, 128));
+    let rect = Rectangle::new(Point::new(14, 20), Size::new(DISPLAY_WIDTH - 28, 132));
     let box_style = PrimitiveStyleBuilder::new()
         .fill_color(PANEL_BG)
         .stroke_color(ACCENT_CYAN)
@@ -1213,7 +1339,7 @@ fn draw_help_overlay(canvas: &mut Canvas) {
 
     let _ = Text::with_baseline(
         "Keymap Cheat-Sheet",
-        Point::new(22, 28),
+        Point::new(22, 25),
         title_style,
         Baseline::Top,
     )
@@ -1224,16 +1350,17 @@ fn draw_help_overlay(canvas: &mut Canvas) {
         ("Z / C", "Previous / Next Tab"),
         ("F / X", "Move Selection / Scroll Body"),
         ("Enter", "Select / Toggle / Open Message"),
+        ("P", "Prompt OpenClaw (on 4:Msgs)"),
         ("Del", "Clear All Messages (on 4:Msgs)"),
         ("H / ?", "Toggle This Keymap Help"),
         ("ESC", "Back / Dismiss / Exit to Launcher"),
     ];
 
-    let mut y = 45;
+    let mut y = 41;
     for (k, d) in entries {
         let _ = Text::with_baseline(k, Point::new(24, y), key_style, Baseline::Top).draw(canvas);
         let _ = Text::with_baseline(d, Point::new(62, y), desc_style, Baseline::Top).draw(canvas);
-        y += 14;
+        y += 13;
     }
 }
 
@@ -1259,11 +1386,14 @@ fn draw_footer_bar(state: &AppState, canvas: &mut Canvas) {
             ConnectModal::MdnsDiscover { .. } => "F/X:Move   Enter:Inspect   ESC:Cancel",
             ConnectModal::ConfirmMdns { .. } => "Optional token   Enter:Confirm   ESC:Cancel",
             ConnectModal::ConfirmDisconnect { .. } => "F/X:Option   Enter:Confirm   ESC:Cancel",
+            ConnectModal::PromptCompose { .. } => {
+                "Type prompt   Enter:Send   Bksp:Del   ESC:Cancel"
+            }
             ConnectModal::None => match state.screen {
                 Screen::Messages if state.active_message_id.is_some() => {
                     "F/X:Scroll   ESC:Back to Messages"
                 }
-                Screen::Messages => "Z/C:Tab F/X:Sel Enter:Open Del:Clr H:Help",
+                Screen::Messages => "Z/C:Tab F/X:Sel Enter:Open P:Prompt H:Help",
                 _ => "Z/C:Tab F/X:Move Enter:Sel H:Help ESC:Exit",
             },
         }
@@ -1397,7 +1527,43 @@ mod tests {
 
         if let Some(ref mut st) = state.status {
             st.expansion_cap = None;
+            st.awaiting_reply = true;
         }
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
+
+        // Also verify 4:Msgs with Outgoing + Incoming + Thinking... + PromptCompose modal
+        state.screen = Screen::Messages;
+        state.active_message_id = None;
+        state.apply_notifications(vec![
+            clawzero_common::ipc::NotificationEntry {
+                id: 2,
+                title: "OpenClaw".to_string(),
+                body: "All systems nominal.".to_string(),
+                priority: NotificationPriority::Active,
+                delivery: clawzero_common::ipc::NotificationDelivery::Auto,
+                timestamp_secs: 1_700_000_010,
+                read: false,
+                direction: clawzero_common::ipc::MessageDirection::Incoming,
+            },
+            clawzero_common::ipc::NotificationEntry {
+                id: 1,
+                title: "You".to_string(),
+                body: "Status check?".to_string(),
+                priority: NotificationPriority::Active,
+                delivery: clawzero_common::ipc::NotificationDelivery::Auto,
+                timestamp_secs: 1_700_000_000,
+                read: true,
+                direction: clawzero_common::ipc::MessageDirection::Outgoing,
+            },
+        ]);
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
+
+        state.modal = ConnectModal::PromptCompose {
+            buffer: "Check battery and temperature".to_string(),
+            error: None,
+        };
         render_app(&state, &mut canvas);
         assert!(canvas.non_zero_pixels() > 100);
     }

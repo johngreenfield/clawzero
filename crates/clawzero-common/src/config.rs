@@ -208,6 +208,9 @@ pub struct ClawZeroConfig {
     /// Opt-in onboard IMU & Grove I2C sensor telemetry (`sensors.read`; disabled by default).
     #[serde(default)]
     pub sensors_enabled: bool,
+    /// Optional explicit OpenClaw chat session key override (defaults to `node-<device_id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_session_key: Option<String>,
     /// Optional explicit hardware device path overrides.
     #[serde(default)]
     pub hardware: HardwareOverrides,
@@ -229,12 +232,23 @@ impl Default for ClawZeroConfig {
             audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             location_enabled: false,
             sensors_enabled: false,
+            chat_session_key: None,
             hardware: HardwareOverrides::default(),
         }
     }
 }
 
 impl ClawZeroConfig {
+    /// Resolve the active OpenClaw chat session key, defaulting to `node-<device_id>`.
+    pub fn effective_chat_session_key(&self, device_id: &str) -> String {
+        self.chat_session_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("node-{device_id}"))
+    }
+
     /// Resolve effective camera rotation, honoring legacy `hardware.camera_rotation` if present.
     pub fn effective_camera_rotation(&self) -> u16 {
         self.hardware
@@ -476,6 +490,7 @@ mod tests {
             audio_device: "plughw:CARD=ES8389Audio,DEV=0".to_string(),
             location_enabled: true,
             sensors_enabled: true,
+            chat_session_key: Some("custom-session".to_string()),
             hardware: HardwareOverrides::default(),
         };
 
@@ -554,6 +569,7 @@ mod tests {
             audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             location_enabled: true,
             sensors_enabled: false,
+            chat_session_key: None,
             hardware: HardwareOverrides::default(),
         };
 

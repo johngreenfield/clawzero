@@ -18,7 +18,8 @@ use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
     Capability, ConnectionState, ExpansionCapInfo, GatewayProfileSummary, GroveSensorInfo,
-    IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
+    IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, NotificationDelivery, NotificationEntry,
+    NotificationPriority, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
@@ -31,8 +32,8 @@ use crate::audio::{select_notification_chime, AudioEngine};
 use crate::expansion::ExpansionManager;
 use crate::gateway::GatewayCommand;
 use crate::notifications::{
-    notifications_path_for_config, now_unix_secs, NotificationEvent, NotificationStore,
-    SanitizedNotification,
+    notifications_path_for_config, now_unix_secs, sanitize_chat_text, NotificationEvent,
+    NotificationStore, SanitizedNotification, MAX_PROMPT_CHARS,
 };
 use crate::sensors::{resolve_include_flags, SensorManager};
 
@@ -56,6 +57,7 @@ pub struct DaemonState {
     expansion_cap: Option<ExpansionCapInfo>,
     sensors: SensorManager,
     grove_sensor: Option<GroveSensorInfo>,
+    awaiting_reply_since: Option<Instant>,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
 }
 
@@ -94,6 +96,7 @@ impl DaemonState {
             expansion_cap: None,
             sensors: SensorManager::new(),
             grove_sensor: None,
+            awaiting_reply_since: None,
             gateway_tx: None,
         })
     }
@@ -177,7 +180,30 @@ impl DaemonState {
             last_command: self.last_command.clone(),
             last_command_at: self.last_command_at,
             unread_notifications: self.notifications.unread_count(),
+            awaiting_reply: self.is_awaiting_reply(),
         }
+    }
+
+    /// Resolve the active OpenClaw chat session key (`node-<device_id>` or config override).
+    pub fn effective_chat_session_key(&self) -> String {
+        self.config
+            .effective_chat_session_key(&self.credentials.device_id)
+    }
+
+    /// Return whether the daemon is currently awaiting an assistant reply (auto-clears after 90 s).
+    pub fn is_awaiting_reply(&self) -> bool {
+        self.awaiting_reply_since
+            .is_some_and(|since| since.elapsed() < crate::gateway::AWAITING_REPLY_TIMEOUT)
+    }
+
+    /// Set or clear the in-memory `awaiting_reply` flag.
+    pub fn set_awaiting_reply(&mut self, awaiting: bool) {
+        self.awaiting_reply_since = if awaiting { Some(Instant::now()) } else { None };
+    }
+
+    /// Clone the Gateway command channel sender, if attached.
+    pub fn gateway_tx(&self) -> Option<mpsc::Sender<GatewayCommand>> {
+        self.gateway_tx.clone()
     }
 
     /// Return the current configuration.
@@ -205,6 +231,9 @@ impl DaemonState {
 
     /// Update the Gateway connection state and human-readable status message.
     pub fn set_connection(&mut self, state: ConnectionState, message: Option<String>) {
+        if state != ConnectionState::Connected {
+            self.awaiting_reply_since = None;
+        }
         self.connection_state = state;
         self.status_message = message;
     }
@@ -231,6 +260,38 @@ impl DaemonState {
                 active: index == self.config.active_profile,
             })
             .collect()
+    }
+
+    /// Store an outgoing prompt message in `notifications.json` (`direction: Outgoing`, `read: true`).
+    pub fn push_outgoing_message(&mut self, body: String) -> NotificationEntry {
+        let ts = now_unix_secs();
+        let clean = sanitize_chat_text(&body, MAX_PROMPT_CHARS);
+        let entry = self
+            .notifications
+            .push_outgoing("You".to_string(), clean, ts);
+        if let Err(err) = self.notifications.save_atomic(&self.notifications_path) {
+            eprintln!(
+                "clawzero-daemon: failed to persist {}: {err}",
+                self.notifications_path.display()
+            );
+        }
+        entry
+    }
+
+    /// Store an incoming chat reply or error notice in `notifications.json` and fire the chime hook.
+    pub fn push_chat_reply(
+        &mut self,
+        title: impl Into<String>,
+        body: String,
+        priority: NotificationPriority,
+    ) -> NotificationEntry {
+        let clean = sanitize_chat_text(&body, MAX_PROMPT_CHARS);
+        self.push_notification(SanitizedNotification {
+            title: title.into(),
+            body: clean,
+            priority,
+            delivery: NotificationDelivery::Auto,
+        })
     }
 
     /// Store an incoming `system.notify` notification, persist atomically, and notify internal subscribers.
@@ -834,6 +895,70 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 Err(err) => IpcResponse::Error {
                     code: "serialize_failed".to_string(),
                     message: err.to_string(),
+                },
+            }
+        }
+        IpcRequest::SendPrompt { message } => {
+            let trimmed = message.trim();
+            if trimmed.is_empty() {
+                return IpcResponse::Error {
+                    code: "invalid_prompt".to_string(),
+                    message: "prompt message cannot be empty".to_string(),
+                };
+            }
+            if trimmed.chars().count() > MAX_PROMPT_CHARS {
+                return IpcResponse::Error {
+                    code: "prompt_too_long".to_string(),
+                    message: format!("prompt message exceeds {MAX_PROMPT_CHARS} characters"),
+                };
+            }
+
+            let (gw_tx, session_key) = {
+                let guard = state.lock().await;
+                if guard.connection_state() != ConnectionState::Connected {
+                    return IpcResponse::Error {
+                        code: "not_connected".to_string(),
+                        message: "Gateway is not connected".to_string(),
+                    };
+                }
+                let Some(tx) = guard.gateway_tx() else {
+                    return IpcResponse::Error {
+                        code: "not_connected".to_string(),
+                        message: "Gateway loop is not running".to_string(),
+                    };
+                };
+                (tx, guard.effective_chat_session_key())
+            };
+
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            if gw_tx
+                .send(GatewayCommand::SendPrompt {
+                    session_key: session_key.clone(),
+                    message: trimmed.to_string(),
+                    ack_tx,
+                })
+                .await
+                .is_err()
+            {
+                return IpcResponse::Error {
+                    code: "not_connected".to_string(),
+                    message: "Gateway loop is unavailable".to_string(),
+                };
+            }
+
+            match tokio::time::timeout(Duration::from_secs(10), ack_rx).await {
+                Ok(Ok(Ok(id))) => IpcResponse::PromptSent { id, session_key },
+                Ok(Ok(Err(reason))) => IpcResponse::Error {
+                    code: "prompt_rejected".to_string(),
+                    message: reason,
+                },
+                Ok(Err(_)) => IpcResponse::Error {
+                    code: "not_connected".to_string(),
+                    message: "Gateway disconnected before acknowledging prompt".to_string(),
+                },
+                Err(_) => IpcResponse::Error {
+                    code: "timeout".to_string(),
+                    message: "timed out waiting for Gateway agent.request ack".to_string(),
                 },
             }
         }

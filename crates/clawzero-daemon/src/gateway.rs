@@ -1,3 +1,4 @@
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -5,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{DeviceAuthPayloadV3, DeviceGrant, OPENCLAW_PROTOCOL_VERSION};
-use clawzero_common::ipc::ConnectionState;
+use clawzero_common::ipc::{ConnectionState, NotificationPriority};
 use clawzero_common::protocol::{
-    build_node_capabilities_from_config, detect_device_token_rejected, detect_pairing_required,
-    ConnectAuth, ConnectChallengePayload, ConnectClientInfo, ConnectParams, EventFrame,
-    GatewayFrame, HelloOkPayload, NodeInvokeError, NodeInvokeRequest, NodeInvokeResultParams,
-    RequestFrame, ResponseFrame, GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE,
-    GATEWAY_ROLE_NODE, MAX_AUDIO_INVOKE_RESULT_BYTES, MAX_NODE_INVOKE_RESULT_BYTES,
+    build_agent_request_frame, build_chat_subscribe_frame, build_node_capabilities_from_config,
+    detect_device_token_rejected, detect_pairing_required, ConnectAuth, ConnectChallengePayload,
+    ConnectClientInfo, ConnectParams, EventFrame, GatewayFrame, HelloOkPayload, NodeInvokeError,
+    NodeInvokeRequest, NodeInvokeResultParams, RequestFrame, ResponseFrame,
+    GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE, GATEWAY_ROLE_NODE,
+    MAX_AUDIO_INVOKE_RESULT_BYTES, MAX_NODE_INVOKE_RESULT_BYTES,
 };
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -36,6 +38,246 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TICK_INTERVAL_MS: u64 = 30_000;
 const MIN_TICK_INTERVAL_MS: u64 = 1_000;
 
+/// Safety timeout after which `awaiting_reply` automatically clears if no `final`/`error` arrives.
+pub const AWAITING_REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+
+const MAX_CHAT_DELTA_RUNS: usize = 16;
+const MAX_CHAT_DELTA_CHARS: usize = 8_192;
+const MAX_SEEN_RUN_IDS: usize = 64;
+
+/// Check whether an incoming `chat` event's `sessionKey` matches our subscribed session key
+/// (exact match or canonicalized suffix such as `agent:main:node-<device_id>`).
+pub fn session_key_matches(subscribed_key: &str, incoming_key: &str) -> bool {
+    let sub = subscribed_key.trim();
+    let inc = incoming_key.trim();
+    if sub.is_empty() || inc.is_empty() {
+        return false;
+    }
+    if inc == sub {
+        return true;
+    }
+    inc.strip_suffix(sub)
+        .is_some_and(|prefix| prefix.ends_with(':'))
+}
+
+/// Extract assistant reply text from a Gateway `chat` event payload.
+///
+/// Supports `payload.message.content` (either an array of `{"type":"text","text":"..."}` blocks
+/// or a plain string), plain `payload.message` string, `payload.text`, and `payload.delta`.
+pub fn extract_chat_text(payload: &serde_json::Value) -> Option<String> {
+    if let Some(msg) = payload.get("message") {
+        if let Some(content) = msg.get("content") {
+            if let Some(s) = content.as_str() {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            } else if let Some(arr) = content.as_array() {
+                let mut parts = Vec::new();
+                for block in arr {
+                    let is_text = block
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .map(|t| t == "text" || t == "output_text")
+                        .unwrap_or(true);
+                    if is_text {
+                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                            if !text.is_empty() {
+                                parts.push(text);
+                            }
+                        }
+                    }
+                }
+                let joined = parts.join("");
+                let trimmed = joined.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        } else if let Some(s) = msg.as_str() {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+
+    if let Some(s) = payload.get("text").and_then(|v| v.as_str()) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+
+    if let Some(s) = payload.get("delta").and_then(|v| v.as_str()) {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+
+    None
+}
+
+/// Terminal outcome parsed from an incoming Gateway `event: "chat"` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEventOutcome {
+    Final {
+        run_id: Option<String>,
+        text: String,
+    },
+    Error {
+        message: String,
+    },
+    Aborted {
+        message: String,
+    },
+}
+
+/// Bounded in-memory tracker for streaming `chat` delta text and `runId` deduplication.
+#[derive(Debug, Default)]
+pub struct ChatStreamTracker {
+    deltas: HashMap<String, String>,
+    seen_final_runs: VecDeque<String>,
+}
+
+impl ChatStreamTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process a single `chat` event payload for `subscribed_key`.
+    pub fn process_chat_event(
+        &mut self,
+        subscribed_key: &str,
+        payload: &serde_json::Value,
+    ) -> Option<ChatEventOutcome> {
+        if let Some(sk) = payload.get("sessionKey").and_then(|v| v.as_str()) {
+            if !session_key_matches(subscribed_key, sk) {
+                return None;
+            }
+        }
+
+        let state = payload.get("state").and_then(|v| v.as_str())?;
+        let run_id = payload
+            .get("runId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        match state {
+            "delta" => {
+                if let (Some(rid), Some(text)) = (run_id, extract_chat_text(payload)) {
+                    if !self.deltas.contains_key(&rid) && self.deltas.len() >= MAX_CHAT_DELTA_RUNS {
+                        if let Some(oldest_key) = self.deltas.keys().next().cloned() {
+                            self.deltas.remove(&oldest_key);
+                        }
+                    }
+                    let is_snapshot = payload.get("message").is_some();
+                    let entry = self.deltas.entry(rid).or_default();
+                    if is_snapshot {
+                        entry.clear();
+                        entry.push_str(&text);
+                    } else {
+                        entry.push_str(&text);
+                    }
+                    if entry.chars().count() > MAX_CHAT_DELTA_CHARS {
+                        *entry = entry.chars().take(MAX_CHAT_DELTA_CHARS).collect();
+                    }
+                }
+                None
+            }
+            "final" => {
+                if let Some(ref rid) = run_id {
+                    if self.seen_final_runs.iter().any(|seen| seen == rid) {
+                        self.deltas.remove(rid);
+                        return None;
+                    }
+                    if self.seen_final_runs.len() >= MAX_SEEN_RUN_IDS {
+                        self.seen_final_runs.pop_front();
+                    }
+                    self.seen_final_runs.push_back(rid.clone());
+                }
+                let buffered = run_id.as_ref().and_then(|rid| self.deltas.remove(rid));
+                let text = extract_chat_text(payload)
+                    .or_else(|| {
+                        buffered.and_then(|b| {
+                            let t = b.trim().to_string();
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t)
+                            }
+                        })
+                    })
+                    .unwrap_or_default();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(ChatEventOutcome::Final { run_id, text })
+                }
+            }
+            "error" => {
+                if let Some(ref rid) = run_id {
+                    self.deltas.remove(rid);
+                }
+                let err_msg = payload
+                    .get("errorMessage")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        payload
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .or_else(|| payload.get("error").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("Error: {s}"))
+                    .unwrap_or_else(|| "Agent returned an error.".to_string());
+                Some(ChatEventOutcome::Error { message: err_msg })
+            }
+            "aborted" => {
+                if let Some(ref rid) = run_id {
+                    self.deltas.remove(rid);
+                }
+                let msg = payload
+                    .get("errorMessage")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| payload.get("reason").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("Aborted: {s}"))
+                    .unwrap_or_else(|| "Agent response aborted.".to_string());
+                Some(ChatEventOutcome::Aborted { message: msg })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Interpret the Gateway `ResponseFrame` returned for a `node.event` (`agent.request`) call.
+pub fn parse_agent_request_ack(res: &ResponseFrame) -> Result<(), String> {
+    if !res.ok {
+        let msg = res
+            .error
+            .as_ref()
+            .map(|e| format!("{}: {}", e.code, e.message))
+            .unwrap_or_else(|| "agent.request rejected by Gateway".to_string());
+        return Err(msg);
+    }
+    if let Some(ref payload) = res.payload {
+        if payload.get("handled").and_then(|v| v.as_bool()) == Some(false) {
+            let reason = payload
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("not handled");
+            return Err(format!("agent.request rejected: {reason}"));
+        }
+    }
+    Ok(())
+}
+
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn next_frame_id(prefix: &str) -> String {
@@ -44,7 +286,6 @@ fn next_frame_id(prefix: &str) -> String {
 }
 
 /// Control commands sent from IPC handlers to the background Gateway WS manager.
-#[derive(Clone)]
 pub enum GatewayCommand {
     StartPairing {
         gateway_url: String,
@@ -55,6 +296,11 @@ pub enum GatewayCommand {
     Reconnect,
     Disconnect {
         forget: bool,
+    },
+    SendPrompt {
+        session_key: String,
+        message: String,
+        ack_tx: tokio::sync::oneshot::Sender<Result<u64, String>>,
     },
 }
 
@@ -80,6 +326,15 @@ impl fmt::Debug for GatewayCommand {
             Self::Disconnect { forget } => f
                 .debug_struct("Disconnect")
                 .field("forget", forget)
+                .finish(),
+            Self::SendPrompt {
+                session_key,
+                message,
+                ..
+            } => f
+                .debug_struct("SendPrompt")
+                .field("session_key", session_key)
+                .field("message_len", &message.len())
                 .finish(),
         }
     }
@@ -292,6 +547,9 @@ pub async fn run_gateway_loop(
                             let mut guard = state.lock().await;
                             guard.set_connection(ConnectionState::Disconnected, Some("disconnected".to_string()));
                         }
+                        Some(GatewayCommand::SendPrompt { ack_tx, .. }) => {
+                            let _ = ack_tx.send(Err("Gateway is not connected".to_string()));
+                        }
                         None => break,
                     }
                 }
@@ -380,6 +638,9 @@ pub async fn run_gateway_loop(
                         target = None;
                         let mut guard = state.lock().await;
                         guard.set_connection(ConnectionState::Disconnected, Some("disconnected".to_string()));
+                    }
+                    Some(GatewayCommand::SendPrompt { ack_tx, .. }) => {
+                        let _ = ack_tx.send(Err("Gateway is reconnecting; try again shortly".to_string()));
                     }
                     None => break,
                 }
@@ -602,7 +863,7 @@ async fn run_single_session(
 
     // 4. Handshake succeeded (`hello-ok`): persist deviceToken if present, clear bootstrapToken.
     target.bootstrap_token = None;
-    {
+    let session_key = {
         let mut guard = state.lock().await;
         if let Some(auth) = hello.auth {
             if let Some(device_token) = auth.device_token {
@@ -621,7 +882,22 @@ async fn run_single_session(
             ConnectionState::Connected,
             Some(format!("connected (protocol v{})", hello.protocol)),
         );
+        guard.effective_chat_session_key()
+    };
+
+    // 4b. Subscribe this node connection to session chat broadcasts (`chat.subscribe`).
+    let subscribe_frame = build_chat_subscribe_frame(next_frame_id("chat-sub"), &session_key);
+    if let Ok(encoded) = serde_json::to_string(&subscribe_frame) {
+        if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
+            return SessionExit::RetryableError(format!("chat.subscribe send failed: {err}"));
+        }
     }
+
+    let mut pending_prompt_acks: HashMap<
+        String,
+        (String, tokio::sync::oneshot::Sender<Result<u64, String>>),
+    > = HashMap::new();
+    let mut chat_tracker = ChatStreamTracker::new();
 
     let tick_ms = hello
         .policy
@@ -669,6 +945,31 @@ async fn run_single_session(
                         guard.set_connection(ConnectionState::Disconnected, Some("disconnected".to_string()));
                         return SessionExit::DisconnectedByCommand;
                     }
+                    Some(GatewayCommand::SendPrompt {
+                        session_key: req_session_key,
+                        message,
+                        ack_tx,
+                    }) => {
+                        let req_id = next_frame_id("agent-req");
+                        let req_frame =
+                            build_agent_request_frame(&req_id, &req_session_key, &message);
+                        match serde_json::to_string(&req_frame) {
+                            Ok(encoded) => {
+                                if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
+                                    let _ = ack_tx
+                                        .send(Err(format!("failed to send agent.request: {err}")));
+                                    return SessionExit::RetryableError(format!(
+                                        "send agent.request failed: {err}"
+                                    ));
+                                }
+                                pending_prompt_acks.insert(req_id, (message, ack_tx));
+                            }
+                            Err(err) => {
+                                let _ = ack_tx
+                                    .send(Err(format!("failed to encode agent.request: {err}")));
+                            }
+                        }
+                    }
                     None => {
                         let _ = ws_tx.send(Message::Close(None)).await;
                         return SessionExit::Shutdown;
@@ -688,8 +989,29 @@ async fn run_single_session(
                 match frame {
                     Some(Ok(Message::Text(text))) => {
                         last_activity = Instant::now();
-                        if let Ok(GatewayFrame::Event(ev)) = serde_json::from_str::<GatewayFrame>(&text) {
-                            if ev.event == "node.invoke.request" {
+                        match serde_json::from_str::<GatewayFrame>(&text) {
+                            Ok(GatewayFrame::Res(res)) => {
+                                if let Some((prompt_body, ack_tx)) =
+                                    pending_prompt_acks.remove(&res.id)
+                                {
+                                    match parse_agent_request_ack(&res) {
+                                        Ok(()) => {
+                                            let entry_id = {
+                                                let mut guard = state.lock().await;
+                                                let entry =
+                                                    guard.push_outgoing_message(prompt_body);
+                                                guard.set_awaiting_reply(true);
+                                                entry.id
+                                            };
+                                            let _ = ack_tx.send(Ok(entry_id));
+                                        }
+                                        Err(reason) => {
+                                            let _ = ack_tx.send(Err(reason));
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(GatewayFrame::Event(ev)) if ev.event == "node.invoke.request" => {
                                 if let Some(payload) = ev.payload {
                                     match serde_json::from_value::<NodeInvokeRequest>(payload) {
                                         Ok(invoke_req) => {
@@ -713,6 +1035,35 @@ async fn run_single_session(
                                     }
                                 }
                             }
+                            Ok(GatewayFrame::Event(ev)) if ev.event == "chat" => {
+                                if let Some(payload) = ev.payload {
+                                    if let Some(outcome) =
+                                        chat_tracker.process_chat_event(&session_key, &payload)
+                                    {
+                                        let mut guard = state.lock().await;
+                                        match outcome {
+                                            ChatEventOutcome::Final { text, .. } => {
+                                                guard.push_chat_reply(
+                                                    "OpenClaw",
+                                                    text,
+                                                    NotificationPriority::Active,
+                                                );
+                                                guard.set_awaiting_reply(false);
+                                            }
+                                            ChatEventOutcome::Error { message }
+                                            | ChatEventOutcome::Aborted { message } => {
+                                                guard.push_chat_reply(
+                                                    "OpenClaw",
+                                                    message,
+                                                    NotificationPriority::Active,
+                                                );
+                                                guard.set_awaiting_reply(false);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
@@ -1184,5 +1535,130 @@ fn encode_bounded_invoke_result_with_limit(
                 message: Some(format!("command '{}' timed out", req.command)),
             }),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn matches_exact_and_canonical_session_keys() {
+        assert!(session_key_matches("node-abc", "node-abc"));
+        assert!(session_key_matches("node-abc", "agent:main:node-abc"));
+        assert!(!session_key_matches(
+            "node-abc",
+            "agent:main:other-node-abc"
+        ));
+        assert!(!session_key_matches("node-abc", "node-def"));
+    }
+
+    #[test]
+    fn parses_chat_events_delta_final_blocks_string_dedup_error_aborted() {
+        let mut tracker = ChatStreamTracker::new();
+        let sub = "node-dev1";
+
+        // Ignore unrelated session
+        let other = json!({
+            "sessionKey": "agent:main:node-other",
+            "runId": "r0",
+            "state": "final",
+            "message": { "content": "wrong session" }
+        });
+        assert_eq!(tracker.process_chat_event(sub, &other), None);
+
+        // Delta followed by final with content block array
+        let delta = json!({
+            "sessionKey": "agent:main:node-dev1",
+            "runId": "run-1",
+            "state": "delta",
+            "delta": "Partial "
+        });
+        assert_eq!(tracker.process_chat_event(sub, &delta), None);
+
+        let final_blocks = json!({
+            "sessionKey": "agent:main:node-dev1",
+            "runId": "run-1",
+            "state": "final",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    { "type": "text", "text": "Hello " },
+                    { "type": "text", "text": "from OpenClaw!" }
+                ]
+            }
+        });
+        assert_eq!(
+            tracker.process_chat_event(sub, &final_blocks),
+            Some(ChatEventOutcome::Final {
+                run_id: Some("run-1".to_string()),
+                text: "Hello from OpenClaw!".to_string(),
+            })
+        );
+
+        // Duplicate final for same runId is deduplicated
+        assert_eq!(tracker.process_chat_event(sub, &final_blocks), None);
+
+        // Final with plain string content
+        let final_str = json!({
+            "sessionKey": "node-dev1",
+            "runId": "run-2",
+            "state": "final",
+            "message": { "content": "Plain string reply" }
+        });
+        assert_eq!(
+            tracker.process_chat_event(sub, &final_str),
+            Some(ChatEventOutcome::Final {
+                run_id: Some("run-2".to_string()),
+                text: "Plain string reply".to_string(),
+            })
+        );
+
+        // Delta fallback when final omits content
+        assert_eq!(
+            tracker.process_chat_event(
+                sub,
+                &json!({ "sessionKey": "node-dev1", "runId": "run-3", "state": "delta", "delta": "Chunk 1 " })
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.process_chat_event(
+                sub,
+                &json!({ "sessionKey": "node-dev1", "runId": "run-3", "state": "delta", "delta": "Chunk 2" })
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.process_chat_event(
+                sub,
+                &json!({ "sessionKey": "node-dev1", "runId": "run-3", "state": "final" })
+            ),
+            Some(ChatEventOutcome::Final {
+                run_id: Some("run-3".to_string()),
+                text: "Chunk 1 Chunk 2".to_string(),
+            })
+        );
+
+        // Error and aborted outcomes
+        assert_eq!(
+            tracker.process_chat_event(
+                sub,
+                &json!({ "sessionKey": "node-dev1", "runId": "run-4", "state": "error", "errorMessage": "rate limited" })
+            ),
+            Some(ChatEventOutcome::Error {
+                message: "Error: rate limited".to_string(),
+            })
+        );
+        assert_eq!(
+            tracker.process_chat_event(
+                sub,
+                &json!({ "sessionKey": "node-dev1", "runId": "run-5", "state": "aborted", "reason": "user cancelled" })
+            ),
+            Some(ChatEventOutcome::Aborted {
+                message: "Aborted: user cancelled".to_string(),
+            })
+        );
     }
 }
