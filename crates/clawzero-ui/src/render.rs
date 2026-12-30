@@ -1255,6 +1255,11 @@ mod tests {
             .unwrap_or_else(|_| "docs/screenshots".to_string());
         std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_735_560_000);
+
         let mut canvas = Canvas::new();
         let mut state = AppState::new();
         state.apply_status(NodeStatus {
@@ -1264,25 +1269,87 @@ mod tests {
             connection_state: ConnectionState::Connected,
             status_message: Some("Connected to OpenClaw Gateway".to_string()),
             gateway_url: Some("wss://openclaw.example.com".to_string()),
+            capabilities: clawzero_common::config::CapabilityConfig {
+                telemetry_enabled: true,
+                camera_enabled: true,
+            },
+            audio_mic_enabled: false,
+            audio_speaker_enabled: true,
+            notify_chime_enabled: true,
+            location_enabled: false,
+            expansion_cap: Some(clawzero_common::ipc::ExpansionCapInfo {
+                id: "cap-lora-1262".to_string(),
+                name: "Cap LoRa-1262 (GNSS)".to_string(),
+                gnss_present: true,
+                i2c_expander_0x43: false,
+                uart_device: "/dev/ttyS0".to_string(),
+                probed_at: now_secs.saturating_sub(120),
+            }),
             battery_percent: Some(84),
             last_command: Some("device.status".to_string()),
+            unread_notifications: 2,
             ..NodeStatus::default()
         });
+        state.apply_notifications(vec![
+            clawzero_common::ipc::NotificationEntry {
+                id: 3,
+                title: "Build Pipeline Complete".to_string(),
+                body: "ARM64 release artifact passed all Store policy checks.".to_string(),
+                priority: NotificationPriority::TimeSensitive,
+                delivery: clawzero_common::ipc::NotificationDelivery::Overlay,
+                timestamp_secs: now_secs.saturating_sub(45),
+                read: false,
+            },
+            clawzero_common::ipc::NotificationEntry {
+                id: 2,
+                title: "Gateway Sync Ready".to_string(),
+                body: "Node telemetry and opt-in capabilities registered.".to_string(),
+                priority: NotificationPriority::Active,
+                delivery: clawzero_common::ipc::NotificationDelivery::Auto,
+                timestamp_secs: now_secs.saturating_sub(420),
+                read: false,
+            },
+            clawzero_common::ipc::NotificationEntry {
+                id: 1,
+                title: "Nightly Backup Finished".to_string(),
+                body: "All snapshots verified with zero errors.".to_string(),
+                priority: NotificationPriority::Passive,
+                delivery: clawzero_common::ipc::NotificationDelivery::System,
+                timestamp_secs: now_secs.saturating_sub(3_900),
+                read: true,
+            },
+        ]);
 
-        let screens = [
-            (Screen::Status, "status.ppm"),
-            (Screen::Connect, "connect.ppm"),
-            (Screen::Capabilities, "capabilities.ppm"),
-        ];
-
-        for (screen, filename) in screens {
-            state.screen = screen;
-            render_app(&state, &mut canvas);
+        let write_ppm = |canvas: &Canvas, filename: &str| {
             let rgb = canvas.to_rgb888();
             let mut ppm = format!("P6\n{DISPLAY_WIDTH} {DISPLAY_HEIGHT}\n255\n").into_bytes();
             ppm.extend_from_slice(&rgb);
             std::fs::write(std::path::Path::new(&out_dir).join(filename), ppm)
                 .expect("write ppm screenshot");
-        }
+        };
+
+        // 1:Stat
+        state.screen = Screen::Status;
+        render_app(&state, &mut canvas);
+        write_ppm(&canvas, "status.ppm");
+
+        // 2:Conn
+        state.screen = Screen::Connect;
+        render_app(&state, &mut canvas);
+        write_ppm(&canvas, "connect.ppm");
+
+        // 3:Caps (scrolled to show camera rotation + opt-in audio & location rows + scroll indicator)
+        state.screen = Screen::Capabilities;
+        state.caps_index = 6;
+        state.caps_scroll = 5;
+        render_app(&state, &mut canvas);
+        write_ppm(&canvas, "capabilities.ppm");
+
+        // 4:Msgs (notifications list with unread * and ! priority indicators)
+        state.screen = Screen::Messages;
+        state.msgs_index = 0;
+        state.active_message_id = None;
+        render_app(&state, &mut canvas);
+        write_ppm(&canvas, "messages.ppm");
     }
 }

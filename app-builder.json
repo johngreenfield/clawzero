@@ -1,12 +1,12 @@
 {
   "package_name": "clawzero",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "app_name": "ClawZero",
   "bin_name": "clawzero-ui",
   "description": "OpenClaw companion node daemon and 320x170 Launcher UI for M5Stack Cardputer Zero",
   "store": {
-    "summary": "OpenClaw companion node and 320x170 Launcher UI for Cardputer Zero",
-    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node (~4 MB RAM). It pairs a non-root background systemd daemon (device.info, device.status, and opt-in IMX219 camera.snap) with a crisp 320x170 Launcher UI featuring live QR code scanning, hardened LAN mDNS discovery, manual URL pairing, and opt-in capability toggles.",
+    "summary": "OpenClaw companion node and 4-tab 320x170 Launcher UI for Cardputer Zero",
+    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node (~4 MB RAM). It bundles a non-root background systemd daemon (device.info, device.status, system.notify, and opt-in IMX219 camera.snap/list, ES8389 ALSA audio.record/play + chimes, and Cap LoRa-1262 GNSS location.get) with a crisp 4-tab 320x170 Launcher UI for status, QR/mDNS/manual pairing, scrollable capability controls, and incoming notifications.",
     "categories": [
       "Hardware & IoT",
       "System Tools"
@@ -14,7 +14,8 @@
     "screenshots": [
       "docs/screenshots/status.png",
       "docs/screenshots/connect.png",
-      "docs/screenshots/capabilities.png"
+      "docs/screenshots/capabilities.png",
+      "docs/screenshots/messages.png"
     ],
     "icon": "packaging/icon.png",
     "license": "MIT",
@@ -26,17 +27,17 @@
     "share_code": "CLWZ",
     "permissions": {
       "camera": true,
-      "microphone": false,
+      "microphone": true,
       "imu": false,
       "network": true,
-      "additional_hardware": false,
+      "additional_hardware": true,
       "background_service": true,
       "external_display": false
     },
     "locales": {
       "zh-CN": {
         "title": "ClawZero",
-        "summary": "适用于 Cardputer Zero 的 OpenClaw 伴侣节点守护进程与 320x170 启动器界面"
+        "summary": "适用于 Cardputer Zero 的 OpenClaw 伴侣节点守护进程与四标签页启动器界面"
       }
     }
   }

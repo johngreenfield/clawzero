@@ -2,6 +2,26 @@
 
 All notable changes to **ClawZero** are documented in this file.
 
+## [0.2.0] - 2026-12-30
+
+Feature release adding OpenClaw `system.notify` notifications (`4:Msgs`), richer IMX219 camera controls (`camera.list` + persisted resolution/quality/rotation), opt-in direct-ALSA audio (`audio.record`, `audio.play`, and notification chimes on ES8389Audio), and non-destructive Cap LoRa-1262 expansion awareness + opt-in GNSS `location.get`.
+
+### Added
+- **Notifications & 4th Tab (`CZ-10`):**
+  - OpenClaw `system.notify` command (`passive` / `active` / `timeSensitive`, sanitized & length-clamped) backed by a 25-entry newest-first in-memory ring buffer and internal broadcast event hook.
+  - 4th UI tab (`4:Msgs`) with top-bar unread indicator, scrollable list with unread `*` and priority `!` markers, word-wrapped scrollable Message Detail view (`Enter` marks read via IPC, `Del`/`Backspace` clears all, `ESC` returns to list), and `--notifications` / `--clear-notifications` SSH CLI flags.
+- **Richer Camera Controls & `camera.list` (`CZ-11`):**
+  - Persisted `camera_resolution` (`640x480`, `1280x720` default, `1920x1080`), `camera_quality` (`60` / `75` / `90`), and `camera_rotation` (`180` / `0`) with backwards-compatible config upgrades.
+  - Advertised `camera.list` alongside `camera.snap` when camera is enabled, strict per-call `camera.snap` override clamping (`160x120..=1920x1080`, quality `10..=95`, `delayMs` `0..=5000`), scrollable `3:Caps` controls, and `--set-camera-res` / `--set-camera-quality` / `--set-camera-rotation` CLI flags.
+- **Opt-In Direct-ALSA Audio & Notification Chimes (`CZ-12`, `CZ-12.1`):**
+  - Opt-in `audio.record` (mono 16-bit PCM WAV via `arecord`, 44-byte RIFF/WAVE header in Rust, zero temp files, 1 MiB cap) and `audio.play` (pure-Rust synthesized `"chime"` / `"alert"` / `"beep"` tones with 500 ms leading / 200 ms trailing ES8389 wake-up silence and 10 ms fade envelopes, or validated base64 WAV clips via `aplay`) on `plughw:CARD=ES8389Audio,DEV=0`.
+  - Non-blocking notification chime listener (`try_lock()`) playing `"chime"` / `"alert"` on non-passive `system.notify` when Speaker + Notify Chime are enabled, plus bounded 10s ALSA `Device or resource busy` retry/backoff to wait out PipeWire idle-suspend holds.
+  - Scrollable `3:Caps` toggles (`Mic`, `Spkr`, `Notify Chime`) and `--set-capability <mic|speaker|chime> <on|off>`.
+- **Expansion Cap Awareness & Opt-In `location.get` (`CZ-13`):**
+  - Non-destructive EXT.CAP probe using an RAII `/sys/class/leds/ext_5v_out/brightness` power guard (saving and restoring rail state on drop/error/timeout), optional `/dev/i2c-1` `0x43` read-only check, and raw 115200 8N1 `/dev/ttyS0` checksummed NMEA 0183 detection for Cap LoRa-1262 (ATGM336H-6N).
+  - Pure-Rust NMEA 0183 parser (`$GNRMC`/`$GPRMC`, `$GNGGA`/`$GPGGA`), in-memory last-fix cache (`maxAgeMs`), opt-in `location.get` with ~2 km coarse grid blurring and stable `LOCATION_DISABLED` / `LOCATION_UNAVAILABLE` / `LOCATION_TIMEOUT` error codes, `expansion_cap` in `device.info` / `device.status` / `1:Stat`, `Loc` + `Probe Exp Cap` in `3:Caps`, `--probe-caps` CLI flag, and `gpio`/`dialout` supplementary groups.
+- **v0.2.0 Release Prep (`CZ-14`):** Bumped workspace/packaging to `0.2.0`, updated `app-builder.json` permissions (`microphone: true`, `additional_hardware: true`), regenerated sanitized 4-tab 320×170 screenshots, and updated `README.md`.
+
 ## [0.1.1] - 2026-12-23
 
 CardputerZero AppStore packaging compliance and Store listing polish.
