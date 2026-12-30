@@ -94,6 +94,18 @@ pub enum Capability {
     Speaker,
     Chime,
     Location,
+    Sensors,
+}
+
+/// Detected M5Stack Grove I2C sensor unit (e.g., Unit ENV III with SHT30 + QMP6988).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroveSensorInfo {
+    pub device: String,
+    pub sensors: Vec<String>,
+    pub i2c_bus: String,
+    /// UTC Unix timestamp in seconds when the Grove port was probed.
+    pub probed_at: u64,
 }
 
 /// Detected Cardputer Zero EXT.CAP expansion hardware (e.g., Cap LoRa-1262 with ATGM336H-6N GNSS).
@@ -203,8 +215,14 @@ pub struct NodeStatus {
     pub audio_device: String,
     #[serde(default)]
     pub location_enabled: bool,
+    #[serde(default)]
+    pub sensors_enabled: bool,
+    #[serde(default)]
+    pub imu_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion_cap: Option<ExpansionCapInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grove_sensor: Option<GroveSensorInfo>,
     pub battery_percent: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi_rssi_dbm: Option<i32>,
@@ -242,7 +260,10 @@ impl Default for NodeStatus {
             notify_chime_enabled: true,
             audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             location_enabled: false,
+            sensors_enabled: false,
+            imu_present: false,
             expansion_cap: None,
+            grove_sensor: None,
             battery_percent: None,
             wifi_rssi_dbm: None,
             daemon_rss_kb: None,
@@ -333,6 +354,10 @@ pub enum IpcRequest {
     DeleteProfile {
         index: usize,
     },
+    ReadSensors {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include: Option<Vec<String>>,
+    },
 }
 
 impl std::fmt::Debug for IpcRequest {
@@ -408,6 +433,10 @@ impl std::fmt::Debug for IpcRequest {
                 .debug_struct("DeleteProfile")
                 .field("index", index)
                 .finish(),
+            Self::ReadSensors { include } => f
+                .debug_struct("ReadSensors")
+                .field("include", include)
+                .finish(),
         }
     }
 }
@@ -431,6 +460,9 @@ pub enum IpcResponse {
     Profiles {
         profiles: Vec<GatewayProfileSummary>,
         active_profile: usize,
+    },
+    Sensors {
+        payload: serde_json::Value,
     },
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]

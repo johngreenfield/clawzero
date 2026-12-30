@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use clawzero_common::config::HardwareOverrides;
-use clawzero_common::ipc::ExpansionCapInfo;
+use clawzero_common::ipc::{ExpansionCapInfo, GroveSensorInfo};
 
 /// Optional environment variable overriding the Linux `/sys/class/power_supply/*` directory.
 pub const POWER_SUPPLY_DIR_ENV: &str = "CLAWZERO_POWER_SUPPLY_DIR";
@@ -21,8 +21,12 @@ pub struct DeviceInfoPayload {
     pub arch: String,
     pub kernel: String,
     pub cpu_count: usize,
+    #[serde(default)]
+    pub imu_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion_cap: Option<ExpansionCapInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grove_sensor: Option<GroveSensorInfo>,
 }
 
 /// Battery telemetry section inside `device.status`.
@@ -124,8 +128,12 @@ pub struct DeviceStatusPayload {
     pub network: NetworkStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rtc: Option<RtcStatus>,
+    #[serde(default)]
+    pub imu_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion_cap: Option<ExpansionCapInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grove_sensor: Option<GroveSensorInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_rss_kb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -354,7 +362,9 @@ mod platform {
             arch: std::env::consts::ARCH.to_string(),
             kernel,
             cpu_count,
+            imu_present: false,
             expansion_cap: None,
+            grove_sensor: None,
         }
     }
 
@@ -421,7 +431,9 @@ mod platform {
             cpu,
             network,
             rtc,
+            imu_present: false,
             expansion_cap: None,
+            grove_sensor: None,
             daemon_rss_kb: read_daemon_rss_kb(),
             active_profile_name: None,
             uptime_seconds,
@@ -643,7 +655,9 @@ mod platform {
             arch: std::env::consts::ARCH.to_string(),
             kernel: "mock-kernel".to_string(),
             cpu_count,
+            imu_present: false,
             expansion_cap: None,
+            grove_sensor: None,
         }
     }
 
@@ -703,7 +717,9 @@ mod platform {
                 device: Some("rtc0".to_string()),
                 time: Some("2026-12-22T16:30:00Z".to_string()),
             }),
+            imu_present: false,
             expansion_cap: None,
+            grove_sensor: None,
             daemon_rss_kb: Some(4120),
             active_profile_name: None,
             uptime_seconds: 1234.5,

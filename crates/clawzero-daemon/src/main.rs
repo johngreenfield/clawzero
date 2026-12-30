@@ -78,6 +78,14 @@ async fn main() {
         probe_state.lock().await.set_expansion_cap(cap);
     });
 
+    // Non-blocking startup Grove I2C probe (never delays IPC or Gateway startup).
+    let grove_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mgr = grove_state.lock().await.sensor_manager();
+        let info = mgr.probe_grove().await;
+        grove_state.lock().await.set_grove_sensor(info);
+    });
+
     if let Err(err) = server.serve(shutdown_rx).await {
         eprintln!("clawzero-daemon: server error: {err}");
         std::process::exit(1);

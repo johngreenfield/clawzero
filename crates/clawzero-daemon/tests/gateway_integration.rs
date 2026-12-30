@@ -701,3 +701,210 @@ async fn device_token_mismatch_halts_reconnect_and_surfaces_repair_hint() {
     let _ = gw_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sensors_read_disabled_and_enabled_over_gateway() {
+    let dir = temp_dir("gw-sensors");
+    let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
+    let ipc_endpoint_cfg = ipc_endpoint(&dir);
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gateway");
+    let gw_addr = gw_listener.local_addr().expect("gateway addr");
+    let gw_url = format!("ws://{gw_addr}");
+
+    // Pre-seed a paired credential store so the daemon connects immediately.
+    let mut creds = CredentialStore::load_or_create(&credentials_path).expect("create creds");
+    creds.gateway_url = Some(gw_url.clone());
+    creds.grant = Some(DeviceGrant {
+        device_token: "sensors-test-token".to_string(),
+        role: "node".to_string(),
+        scopes: vec![],
+        issued_at_ms: Some(1_737_264_000_000),
+    });
+    creds.save_atomic(&credentials_path).expect("save creds");
+
+    let observed_results: Arc<Mutex<Vec<NodeInvokeResultParams>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let observed_sensors_advertised = Arc::new(AtomicBool::new(false));
+    let (gw_shutdown_tx, mut gw_shutdown_rx) = watch::channel(false);
+
+    let gw_results = Arc::clone(&observed_results);
+    let gw_adv = Arc::clone(&observed_sensors_advertised);
+    let gw_task = tokio::spawn(async move {
+        let mut conn_num: u32 = 0;
+        loop {
+            tokio::select! {
+                _ = gw_shutdown_rx.changed() => break,
+                accepted = gw_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    conn_num += 1;
+                    let this_conn = conn_num;
+                    let results_ref = Arc::clone(&gw_results);
+                    let adv_ref = Arc::clone(&gw_adv);
+                    tokio::spawn(async move {
+                        let Ok(ws) = accept_async(stream).await else { return };
+                        let (mut tx, mut rx) = ws.split();
+                        let challenge = GatewayFrame::Event(EventFrame {
+                            event: "connect.challenge".to_string(),
+                            payload: Some(json!({ "nonce": format!("s-{this_conn}"), "ts": 1_737_264_000_000u64 })),
+                            seq: Some(0),
+                        });
+                        let _ = tx.send(Message::Text(serde_json::to_string(&challenge).unwrap().into())).await;
+
+                        let Some(Ok(Message::Text(raw_req))) = rx.next().await else { return };
+                        let Ok(GatewayFrame::Req(RequestFrame { id, params, .. })) =
+                            serde_json::from_str::<GatewayFrame>(&raw_req)
+                        else {
+                            return;
+                        };
+                        let connect_params: ConnectParams =
+                            serde_json::from_value(params.unwrap()).expect("ConnectParams");
+                        let has_sensors = connect_params.caps.iter().any(|c| c == "sensors")
+                            && connect_params.commands.iter().any(|c| c == "sensors.read");
+                        if has_sensors {
+                            adv_ref.store(true, Ordering::SeqCst);
+                        }
+
+                        let hello = GatewayFrame::Res(ResponseFrame {
+                            id,
+                            ok: true,
+                            payload: Some(json!({
+                                "type": "hello-ok",
+                                "protocol": 4,
+                                "policy": { "tickIntervalMs": 30000 }
+                            })),
+                            error: None,
+                        });
+                        let _ = tx.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await;
+
+                        let inv_id = if has_sensors { "sens-enabled" } else { "sens-disabled" };
+                        let inv = GatewayFrame::Event(EventFrame {
+                            event: "node.invoke.request".to_string(),
+                            payload: Some(json!({
+                                "id": inv_id,
+                                "nodeId": connect_params.device.id,
+                                "command": "sensors.read",
+                                "paramsJSON": "{\"include\":[\"imu\",\"grove\"]}",
+                                "timeoutMs": 5000
+                            })),
+                            seq: Some(1),
+                        });
+                        let _ = tx.send(Message::Text(serde_json::to_string(&inv).unwrap().into())).await;
+
+                        while let Some(Ok(Message::Text(msg))) = rx.next().await {
+                            if let Ok(GatewayFrame::Req(RequestFrame { method, params, .. })) =
+                                serde_json::from_str::<GatewayFrame>(&msg)
+                            {
+                                if method == "node.invoke.result" {
+                                    if let Some(p) = params {
+                                        if let Ok(res) = serde_json::from_value::<NodeInvokeResultParams>(p) {
+                                            results_ref.lock().await.push(res);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let (gw_cmd_tx, gw_cmd_rx) = mpsc::channel(16);
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone(), credentials_path.clone())
+            .expect("load daemon state")
+            .with_gateway_tx(gw_cmd_tx),
+    ));
+    let ipc_server = IpcServer::bind(&ipc_endpoint_cfg, Arc::clone(&state))
+        .await
+        .expect("bind ipc");
+    let bound_ipc = ipc_server.bound_endpoint();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let ipc_task = tokio::spawn({
+        let rx = shutdown_rx.clone();
+        async move { ipc_server.serve(rx).await }
+    });
+    let gw_loop_task = tokio::spawn({
+        let st = Arc::clone(&state);
+        let rx = shutdown_rx.clone();
+        async move {
+            run_gateway_loop(
+                st,
+                gw_cmd_rx,
+                rx,
+                GatewayLoopConfig {
+                    initial_backoff: Duration::from_millis(20),
+                    max_backoff: Duration::from_millis(40),
+                    pending_approval_backoff: Duration::from_millis(20),
+                    handshake_timeout: Duration::from_secs(2),
+                },
+            )
+            .await;
+        }
+    });
+
+    // Wait for initial disabled sensors.read result
+    for _ in 0..50 {
+        if !observed_results.lock().await.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    {
+        let results = observed_results.lock().await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "sens-disabled");
+        assert!(!results[0].ok);
+        assert_eq!(
+            results[0].error.as_ref().and_then(|e| e.code.as_deref()),
+            Some("SENSORS_DISABLED")
+        );
+    }
+
+    // Enable sensors via IPC -> triggers reconnect advertising sensors.read
+    let ipc_client = IpcClient::new(bound_ipc);
+    let st = ipc_client
+        .set_capability(Capability::Sensors, true)
+        .await
+        .expect("enable sensors");
+    assert!(st.sensors_enabled);
+
+    for _ in 0..60 {
+        if observed_sensors_advertised.load(Ordering::SeqCst)
+            && observed_results.lock().await.len() >= 2
+        {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(observed_sensors_advertised.load(Ordering::SeqCst));
+    {
+        let results = observed_results.lock().await;
+        let enabled_res = results
+            .iter()
+            .find(|r| r.id == "sens-enabled")
+            .expect("sens-enabled invoke result");
+        assert!(enabled_res.ok);
+        let payload_json = enabled_res
+            .payload_json
+            .as_deref()
+            .expect("sensors.read payloadJSON");
+        assert!(payload_json.len() <= MAX_NODE_INVOKE_RESULT_BYTES);
+        let val: serde_json::Value = serde_json::from_str(payload_json).expect("valid JSON");
+        assert!(val.get("timestamp").and_then(|v| v.as_str()).is_some());
+        assert!(val.get("grove").is_some());
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = gw_shutdown_tx.send(true);
+    let _ = ipc_task.await;
+    let _ = gw_loop_task.await;
+    let _ = gw_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -96,6 +96,7 @@ pub enum UiAction {
     },
     ClearNotifications,
     ProbeExpansion,
+    ProbeGrove,
     SwitchProfile {
         index: usize,
     },
@@ -157,6 +158,8 @@ pub const CAPS_MENU_ITEMS: &[&str] = &[
     "Notify Chime",
     "Loc (location.get)",
     "Probe Exp Cap",
+    "Sens (sensors.read)",
+    "Probe Grove",
 ];
 
 const MAX_URL_INPUT_LEN: usize = 128;
@@ -613,6 +616,11 @@ impl AppState {
                     .as_ref()
                     .map(|s| s.location_enabled)
                     .unwrap_or(false);
+                let current_sens = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.sensors_enabled)
+                    .unwrap_or(false);
                 match self.caps_index {
                     0 => UiAction::SetCapability {
                         capability: Capability::Telemetry,
@@ -674,6 +682,14 @@ impl AppState {
                     9 => {
                         self.set_toast("Probing EXT.CAP...");
                         UiAction::ProbeExpansion
+                    }
+                    10 => UiAction::SetCapability {
+                        capability: Capability::Sensors,
+                        enabled: !current_sens,
+                    },
+                    11 => {
+                        self.set_toast("Probing Grove I2C...");
+                        UiAction::ProbeGrove
                     }
                     _ => UiAction::None,
                 }
@@ -1181,6 +1197,22 @@ mod tests {
         assert_eq!(app.caps_index, 9);
         assert_eq!(app.caps_scroll, 6);
         assert_eq!(app.handle_event(UiEvent::Select), UiAction::ProbeExpansion);
+
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 10);
+        assert_eq!(app.caps_scroll, 7);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetCapability {
+                capability: Capability::Sensors,
+                enabled: true,
+            }
+        );
+
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 11);
+        assert_eq!(app.caps_scroll, 8);
+        assert_eq!(app.handle_event(UiEvent::Select), UiAction::ProbeGrove);
 
         // Wrap back to top: caps_index == 0, caps_scroll == 0
         app.handle_event(UiEvent::Char('x'));

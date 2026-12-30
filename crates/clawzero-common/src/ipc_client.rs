@@ -348,6 +348,23 @@ impl IpcClient {
             ))),
         }
     }
+
+    /// Read live onboard IMU and/or Grove I2C sensor telemetry (and refresh cached Grove status).
+    pub async fn read_sensors(
+        &self,
+        include: Option<Vec<String>>,
+    ) -> Result<serde_json::Value, ClawZeroError> {
+        let client = self.clone().with_timeout(Duration::from_secs(6));
+        match client.request(&IpcRequest::ReadSensors { include }).await? {
+            IpcResponse::Sensors { payload } => Ok(payload),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to read_sensors: {other:?}"
+            ))),
+        }
+    }
 }
 
 async fn exchange_json_line<S>(stream: S, req: &IpcRequest) -> Result<IpcResponse, ClawZeroError>

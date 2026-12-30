@@ -248,6 +248,17 @@ pub async fn run_sim(client: IpcClient) {
                         let _ = tx.send(res).await;
                     });
                 }
+                UiAction::ProbeGrove => {
+                    let probe_client = action_client.clone();
+                    let tx = status_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = probe_client
+                            .read_sensors(Some(vec!["grove".to_string()]))
+                            .await;
+                        let res = probe_client.status().await.map_err(|e| e.to_string());
+                        let _ = tx.send(res).await;
+                    });
+                }
                 UiAction::SwitchProfile { index } => {
                     match action_client.switch_profile(index).await {
                         Ok(status) => {

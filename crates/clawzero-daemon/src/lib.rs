@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod expansion;
 pub mod gateway;
 pub mod notifications;
+pub mod sensors;
 pub mod telemetry;
 
 use std::path::PathBuf;
@@ -16,8 +17,8 @@ use clawzero_common::config::{
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
-    Capability, ConnectionState, ExpansionCapInfo, GatewayProfileSummary, IpcEndpoint, IpcRequest,
-    IpcResponse, NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
+    Capability, ConnectionState, ExpansionCapInfo, GatewayProfileSummary, GroveSensorInfo,
+    IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
@@ -33,6 +34,7 @@ use crate::notifications::{
     notifications_path_for_config, now_unix_secs, NotificationEvent, NotificationStore,
     SanitizedNotification,
 };
+use crate::sensors::{resolve_include_flags, SensorManager};
 
 /// Shared runtime state owned by `clawzero-daemon`.
 #[derive(Debug)]
@@ -52,6 +54,8 @@ pub struct DaemonState {
     audio: AudioEngine,
     expansion: ExpansionManager,
     expansion_cap: Option<ExpansionCapInfo>,
+    sensors: SensorManager,
+    grove_sensor: Option<GroveSensorInfo>,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
 }
 
@@ -88,6 +92,8 @@ impl DaemonState {
             audio: AudioEngine::new(),
             expansion: ExpansionManager::new(),
             expansion_cap: None,
+            sensors: SensorManager::new(),
+            grove_sensor: None,
             gateway_tx: None,
         })
     }
@@ -110,6 +116,21 @@ impl DaemonState {
     /// Update the cached expansion cap probe result.
     pub fn set_expansion_cap(&mut self, cap: Option<ExpansionCapInfo>) {
         self.expansion_cap = cap;
+    }
+
+    /// Return a cloneable handle to the shared [`SensorManager`] (mutex-guarded Grove bus).
+    pub fn sensor_manager(&self) -> SensorManager {
+        self.sensors.clone()
+    }
+
+    /// Return the most recently detected Grove I2C sensor info, if any.
+    pub fn grove_sensor(&self) -> Option<GroveSensorInfo> {
+        self.grove_sensor.clone()
+    }
+
+    /// Update the cached Grove I2C sensor info.
+    pub fn set_grove_sensor(&mut self, info: Option<GroveSensorInfo>) {
+        self.grove_sensor = info;
     }
 
     /// Attach a channel for sending live control commands to the Gateway WS loop.
@@ -142,6 +163,9 @@ impl DaemonState {
             audio_device: self.config.audio_device.clone(),
             location_enabled: self.config.location_enabled,
             expansion_cap: self.expansion_cap.clone(),
+            sensors_enabled: self.config.sensors_enabled,
+            imu_present: SensorManager::is_imu_present(),
+            grove_sensor: self.grove_sensor.clone(),
             battery_percent: telemetry::read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
@@ -345,6 +369,10 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 Capability::Location => {
                     advertised_changed = guard.config.location_enabled != enabled;
                     guard.config.location_enabled = enabled;
+                }
+                Capability::Sensors => {
+                    advertised_changed = guard.config.sensors_enabled != enabled;
+                    guard.config.sensors_enabled = enabled;
                 }
             }
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
@@ -784,6 +812,29 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             IpcResponse::Profiles {
                 profiles: guard.profile_summaries(),
                 active_profile: guard.config.active_profile,
+            }
+        }
+        IpcRequest::ReadSensors { include } => {
+            let flags = match resolve_include_flags(include.as_deref()) {
+                Ok(f) => f,
+                Err(msg) => {
+                    return IpcResponse::Error {
+                        code: "invalid_params".to_string(),
+                        message: msg,
+                    };
+                }
+            };
+            let mgr = state.lock().await.sensor_manager();
+            let (payload, refreshed_grove) = mgr.read_sensors(flags).await;
+            if let Some(info) = refreshed_grove {
+                state.lock().await.set_grove_sensor(info);
+            }
+            match serde_json::to_value(&payload) {
+                Ok(val) => IpcResponse::Sensors { payload: val },
+                Err(err) => IpcResponse::Error {
+                    code: "serialize_failed".to_string(),
+                    message: err.to_string(),
+                },
             }
         }
     }

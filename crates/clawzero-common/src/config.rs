@@ -205,6 +205,9 @@ pub struct ClawZeroConfig {
     /// Opt-in GNSS location reporting (`location.get`; disabled by default).
     #[serde(default)]
     pub location_enabled: bool,
+    /// Opt-in onboard IMU & Grove I2C sensor telemetry (`sensors.read`; disabled by default).
+    #[serde(default)]
+    pub sensors_enabled: bool,
     /// Optional explicit hardware device path overrides.
     #[serde(default)]
     pub hardware: HardwareOverrides,
@@ -225,6 +228,7 @@ impl Default for ClawZeroConfig {
             notify_chime_enabled: true,
             audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             location_enabled: false,
+            sensors_enabled: false,
             hardware: HardwareOverrides::default(),
         }
     }
@@ -471,6 +475,7 @@ mod tests {
             notify_chime_enabled: false,
             audio_device: "plughw:CARD=ES8389Audio,DEV=0".to_string(),
             location_enabled: true,
+            sensors_enabled: true,
             hardware: HardwareOverrides::default(),
         };
 
@@ -508,6 +513,7 @@ mod tests {
         assert!(parsed.notify_chime_enabled);
         assert_eq!(parsed.audio_device, DEFAULT_AUDIO_DEVICE);
         assert!(!parsed.location_enabled);
+        assert!(!parsed.sensors_enabled);
         assert!(parsed.profiles.is_empty());
         assert_eq!(parsed.active_profile, 0);
 
@@ -547,6 +553,7 @@ mod tests {
             notify_chime_enabled: true,
             audio_device: DEFAULT_AUDIO_DEVICE.to_string(),
             location_enabled: true,
+            sensors_enabled: false,
             hardware: HardwareOverrides::default(),
         };
 

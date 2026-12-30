@@ -146,6 +146,17 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     // 3d. Expansion probe IPC round-trip works cleanly without physical cap hardware
     let _probed = client.probe_expansion().await.expect("probe expansion");
 
+    // 3e. Sensors capability toggle + read_sensors IPC round-trip
+    assert!(!loc_st.sensors_enabled);
+    let sens_st = client
+        .set_capability(Capability::Sensors, true)
+        .await
+        .expect("enable sensors");
+    assert!(sens_st.sensors_enabled);
+    let sens_payload = client.read_sensors(None).await.expect("read_sensors");
+    assert!(sens_payload.get("timestamp").is_some());
+    assert!(sens_payload.get("grove").is_some());
+
     // 4. start_pairing rejects insecure ws:// Tailscale URL, accepts wss://, and disconnect works
     let rejected = client
         .start_pairing(
@@ -209,6 +220,7 @@ async fn ipc_round_trip_and_config_persistence_across_restarts() {
     assert!(reloaded.audio_speaker_enabled);
     assert!(!reloaded.notify_chime_enabled);
     assert!(reloaded.location_enabled);
+    assert!(reloaded.sensors_enabled);
     assert_eq!(
         reloaded.gateway_url.as_deref(),
         Some("wss://gateway.example.ts.net")

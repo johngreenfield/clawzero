@@ -198,7 +198,7 @@ async fn main() {
             "--set-capability" => {
                 let (Some(cap_arg), Some(val_arg)) = (args.get(2), args.get(3)) else {
                     eprintln!(
-                        "Usage: clawzero-ui --set-capability <telemetry|camera|mic|speaker|chime|location> <on|off>"
+                        "Usage: clawzero-ui --set-capability <telemetry|camera|mic|speaker|chime|location|sensors> <on|off>"
                     );
                     std::process::exit(2);
                 };
@@ -209,9 +209,10 @@ async fn main() {
                     "speaker" => Capability::Speaker,
                     "chime" => Capability::Chime,
                     "location" => Capability::Location,
+                    "sensors" => Capability::Sensors,
                     other => {
                         eprintln!(
-                            "Unknown capability '{other}' (expected 'telemetry', 'camera', 'mic', 'speaker', 'chime', or 'location')"
+                            "Unknown capability '{other}' (expected 'telemetry', 'camera', 'mic', 'speaker', 'chime', 'location', or 'sensors')"
                         );
                         std::process::exit(2);
                     }
@@ -307,6 +308,20 @@ async fn main() {
                     }
                 }
             }
+            "--read-sensors" => {
+                let sensor_client = client.with_timeout(std::time::Duration::from_secs(6));
+                match sensor_client.read_sensors(None).await {
+                    Ok(payload) => {
+                        let pretty = serde_json::to_string_pretty(&payload).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC read_sensors failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--disconnect" => {
                 let forget = args.iter().any(|a| a == "--forget");
                 match client.disconnect(forget).await {
@@ -330,7 +345,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --read-sensors, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
                 );
                 std::process::exit(2);
             }

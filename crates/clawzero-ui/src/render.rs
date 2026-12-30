@@ -224,13 +224,27 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
         None => "--dBm".to_string(),
     };
     let sys_line = format!("{uptime}  {rss_part}  {rssi_part}");
-    let cap_str = match st.expansion_cap.as_ref() {
-        Some(cap) => cap
-            .name
-            .strip_prefix("Cap ")
-            .unwrap_or(&cap.name)
-            .to_string(),
-        None => "None".to_string(),
+    let (hw_label, hw_val) = match (st.expansion_cap.as_ref(), st.grove_sensor.as_ref()) {
+        (Some(cap), Some(grove)) => {
+            let cap_short = cap
+                .name
+                .strip_prefix("Cap ")
+                .unwrap_or(&cap.name)
+                .split(" (")
+                .next()
+                .unwrap_or(&cap.name);
+            let grove_short = grove.device.strip_prefix("Unit ").unwrap_or(&grove.device);
+            ("Cap:", format!("{cap_short} | {grove_short}"))
+        }
+        (Some(cap), None) => (
+            "Cap:",
+            cap.name
+                .strip_prefix("Cap ")
+                .unwrap_or(&cap.name)
+                .to_string(),
+        ),
+        (None, Some(grove)) => ("Grove:", grove.device.clone()),
+        (None, None) => ("Cap:", "None".to_string()),
     };
 
     let rows = [
@@ -239,7 +253,7 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
         ("Device:", format!("{dev_id}  v{}", st.daemon_version)),
         ("Sys:", truncate_str(&sys_line, 40)),
         ("LastCmd:", truncate_str(&last_cmd, 40)),
-        ("Cap:", truncate_str(&cap_str, 40)),
+        (hw_label, truncate_str(&hw_val, 40)),
     ];
 
     let mut y = 22;
@@ -435,6 +449,11 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
         .as_ref()
         .map(|s| s.location_enabled)
         .unwrap_or(false);
+    let sens_on = state
+        .status
+        .as_ref()
+        .map(|s| s.sensors_enabled)
+        .unwrap_or(false);
 
     let start = state.caps_scroll;
     let end = (start + CAPS_VISIBLE_ROWS).min(total);
@@ -522,6 +541,15 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
                 if loc_on { BADGE_ONLINE } else { TEXT_MUTED },
             ),
             9 => ("[RUN]".to_string(), ACCENT_CYAN),
+            10 => (
+                if sens_on {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if sens_on { BADGE_ONLINE } else { TEXT_MUTED },
+            ),
+            11 => ("[RUN]".to_string(), ACCENT_CYAN),
             _ => (String::new(), TEXT_MUTED),
         };
         let val_x = (DISPLAY_WIDTH as i32) - 10 - (val_text.len() as i32) * 6;
@@ -1342,6 +1370,34 @@ mod tests {
 
         // Also verify help overlay renders cleanly without panic
         state.show_help = true;
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
+
+        // Also verify 1:Stat with both Expansion Cap and Grove Unit ENV III, and Grove-only
+        state.show_help = false;
+        state.screen = Screen::Status;
+        if let Some(ref mut st) = state.status {
+            st.grove_sensor = Some(clawzero_common::ipc::GroveSensorInfo {
+                device: "Unit ENV III".to_string(),
+                sensors: vec!["sht30".to_string(), "qmp6988".to_string()],
+                i2c_bus: "/dev/i2c-1".to_string(),
+                probed_at: 1_700_000_000,
+            });
+            st.expansion_cap = Some(clawzero_common::ipc::ExpansionCapInfo {
+                id: "cap-lora-1262".to_string(),
+                name: "Cap LoRa-1262 (GNSS)".to_string(),
+                gnss_present: true,
+                i2c_expander_0x43: false,
+                uart_device: "/dev/ttyS0".to_string(),
+                probed_at: 1_700_000_000,
+            });
+        }
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
+
+        if let Some(ref mut st) = state.status {
+            st.expansion_cap = None;
+        }
         render_app(&state, &mut canvas);
         assert!(canvas.non_zero_pixels() > 100);
     }

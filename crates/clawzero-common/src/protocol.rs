@@ -261,11 +261,12 @@ pub fn build_node_capabilities(
 pub fn build_node_capabilities_from_config(
     cfg: &ClawZeroConfig,
 ) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
-    build_node_capabilities_full(
+    build_node_capabilities_all(
         &cfg.capabilities,
         cfg.audio_mic_enabled,
         cfg.audio_speaker_enabled,
         cfg.location_enabled,
+        cfg.sensors_enabled,
     )
 }
 
@@ -275,7 +276,7 @@ pub fn build_node_capabilities_with_audio(
     audio_mic_enabled: bool,
     audio_speaker_enabled: bool,
 ) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
-    build_node_capabilities_full(cfg, audio_mic_enabled, audio_speaker_enabled, false)
+    build_node_capabilities_all(cfg, audio_mic_enabled, audio_speaker_enabled, false, false)
 }
 
 /// Build dynamic `caps`, `commands`, and `permissions` including opt-in audio and location capabilities.
@@ -284,6 +285,23 @@ pub fn build_node_capabilities_full(
     audio_mic_enabled: bool,
     audio_speaker_enabled: bool,
     location_enabled: bool,
+) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
+    build_node_capabilities_all(
+        cfg,
+        audio_mic_enabled,
+        audio_speaker_enabled,
+        location_enabled,
+        false,
+    )
+}
+
+/// Build dynamic `caps`, `commands`, and `permissions` including all opt-in hardware capabilities.
+pub fn build_node_capabilities_all(
+    cfg: &CapabilityConfig,
+    audio_mic_enabled: bool,
+    audio_speaker_enabled: bool,
+    location_enabled: bool,
+    sensors_enabled: bool,
 ) -> (Vec<String>, Vec<String>, BTreeMap<String, bool>) {
     let mut caps = Vec::new();
     let mut commands = Vec::new();
@@ -325,6 +343,14 @@ pub fn build_node_capabilities_full(
         permissions.insert("location".to_string(), true);
     } else {
         permissions.insert("location".to_string(), false);
+    }
+
+    if sensors_enabled {
+        caps.push("sensors".to_string());
+        commands.push("sensors.read".to_string());
+        permissions.insert("sensors".to_string(), true);
+    } else {
+        permissions.insert("sensors".to_string(), false);
     }
 
     (caps, commands, permissions)
@@ -482,6 +508,14 @@ mod tests {
         assert!(caps.iter().any(|c| c == "location"));
         assert!(cmds.iter().any(|c| c == "location.get"));
         assert_eq!(perms.get("location"), Some(&true));
+        assert!(!caps.iter().any(|c| c == "sensors"));
+        assert!(!cmds.iter().any(|c| c == "sensors.read"));
+
+        // Sensors enabled
+        let (caps, cmds, perms) = build_node_capabilities_all(&base, false, false, false, true);
+        assert!(caps.iter().any(|c| c == "sensors"));
+        assert!(cmds.iter().any(|c| c == "sensors.read"));
+        assert_eq!(perms.get("sensors"), Some(&true));
     }
 
     #[test]

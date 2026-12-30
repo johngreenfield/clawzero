@@ -28,6 +28,7 @@ use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 
 use crate::camera::{capture_camera_snap, list_cameras, CameraSnapDefaults};
 use crate::notifications::{parse_and_sanitize_notify_params, SystemNotifyResult};
+use crate::sensors::{parse_sensors_read_params, SensorManager};
 use crate::telemetry::{collect_device_info, collect_device_status};
 use crate::DaemonState;
 
@@ -896,6 +897,9 @@ async fn dispatch_node_invoke(
         location_enabled,
         expansion_manager,
         expansion_cap,
+        sensors_enabled,
+        sensor_manager,
+        grove_sensor,
         active_profile_name,
     ) = {
         let mut guard = state.lock().await;
@@ -916,6 +920,9 @@ async fn dispatch_node_invoke(
             cfg.location_enabled,
             guard.expansion_manager(),
             guard.expansion_cap(),
+            cfg.sensors_enabled,
+            guard.sensor_manager(),
+            guard.grove_sensor(),
             cfg.active_gateway_profile().map(|p| p.name.clone()),
         )
     };
@@ -944,7 +951,9 @@ async fn dispatch_node_invoke(
             }
             let work = timeout(invoke_timeout, async move {
                 let mut info = collect_device_info();
+                info.imu_present = SensorManager::is_imu_present();
                 info.expansion_cap = expansion_cap;
+                info.grove_sensor = grove_sensor;
                 serde_json::to_string(&info)
             })
             .await;
@@ -959,7 +968,9 @@ async fn dispatch_node_invoke(
             }
             let work = timeout(invoke_timeout, async move {
                 let mut status = collect_device_status(&hardware);
+                status.imu_present = SensorManager::is_imu_present();
                 status.expansion_cap = expansion_cap;
+                status.grove_sensor = grove_sensor;
                 status.active_profile_name = active_profile_name;
                 serde_json::to_string(&status)
             })
@@ -1088,6 +1099,26 @@ async fn dispatch_node_invoke(
                         encode_bounded_invoke_result(req, work)
                     }
                     Err(err) => make_err(err.code(), err.message().to_string()),
+                }
+            }
+        }
+        "sensors.read" => {
+            if !sensors_enabled {
+                make_err(
+                    "SENSORS_DISABLED",
+                    "sensors.read is disabled by user configuration".to_string(),
+                )
+            } else {
+                match parse_sensors_read_params(req.params_json.as_deref()) {
+                    Ok(flags) => {
+                        let (payload, refreshed_grove) = sensor_manager.read_sensors(flags).await;
+                        if let Some(info) = refreshed_grove {
+                            state.lock().await.set_grove_sensor(info);
+                        }
+                        let work = Ok(serde_json::to_string(&payload));
+                        encode_bounded_invoke_result(req, work)
+                    }
+                    Err(msg) => make_err("INVALID_PARAMS", msg),
                 }
             }
         }
