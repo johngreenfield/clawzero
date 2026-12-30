@@ -1,8 +1,26 @@
 use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clawzero_common::ipc::{NotificationDelivery, NotificationEntry, NotificationPriority};
+use clawzero_common::error::ClawZeroError;
+use clawzero_common::ipc::{
+    MessageDirection, NotificationDelivery, NotificationEntry, NotificationPriority,
+};
 use serde::{Deserialize, Serialize};
+
+static NOTIF_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Derive the persisted `notifications.json` path alongside `config_path`.
+pub fn notifications_path_for_config(config_path: &Path) -> PathBuf {
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    parent.join("notifications.json")
+}
 
 /// Maximum number of notifications retained in memory (newest first) to keep daemon RSS low.
 pub const MAX_NOTIFICATIONS: usize = 25;
@@ -147,7 +165,26 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Bounded in-memory ring buffer storing up to [`MAX_NOTIFICATIONS`] entries (newest first).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedNotifications {
+    #[serde(default = "default_schema_version")]
+    version: u32,
+    #[serde(default = "default_next_id")]
+    next_id: u64,
+    #[serde(default)]
+    entries: Vec<NotificationEntry>,
+}
+
+fn default_schema_version() -> u32 {
+    1
+}
+
+fn default_next_id() -> u64 {
+    1
+}
+
+/// Bounded in-memory ring buffer storing up to [`MAX_NOTIFICATIONS`] entries (newest first),
+/// with atomic `0600` persistence to `notifications.json`.
 #[derive(Debug)]
 pub struct NotificationStore {
     next_id: u64,
@@ -168,6 +205,91 @@ impl NotificationStore {
         }
     }
 
+    /// Load persisted notifications from `path`, gracefully falling back to an empty store
+    /// if the file is missing or corrupt while preserving monotonic IDs.
+    pub fn load_or_default(path: &Path) -> Self {
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::new(),
+            Err(err) => {
+                eprintln!(
+                    "clawzero-daemon: failed to read {}: {err}; starting with empty notification buffer",
+                    path.display()
+                );
+                return Self::new();
+            }
+        };
+
+        match serde_json::from_str::<PersistedNotifications>(&raw) {
+            Ok(mut persisted) => {
+                if persisted.entries.len() > MAX_NOTIFICATIONS {
+                    persisted.entries.truncate(MAX_NOTIFICATIONS);
+                }
+                let max_seen = persisted.entries.iter().map(|e| e.id).max().unwrap_or(0);
+                let next_id = persisted.next_id.max(max_seen.saturating_add(1)).max(1);
+                Self {
+                    next_id,
+                    entries: persisted.entries.into(),
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "clawzero-daemon: corrupt {}: {err}; starting with empty notification buffer",
+                    path.display()
+                );
+                Self::new()
+            }
+        }
+    }
+
+    /// Atomically persist the notification ring buffer to `path` with `0600` permissions on Unix.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ClawZeroError> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+
+        let seq = NOTIF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("notifications.json");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let snapshot = PersistedNotifications {
+            version: 1,
+            next_id: self.next_id,
+            entries: self.entries.iter().cloned().collect(),
+        };
+        let serialized = serde_json::to_string_pretty(&snapshot).map_err(|e| {
+            ClawZeroError::Config(format!("failed to serialize notifications: {e}"))
+        })?;
+
+        let write_result = (|| -> Result<(), ClawZeroError> {
+            let mut file = open_private_file(&tmp_path)?;
+            file.write_all(serialized.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, path)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result
+    }
+
     /// Push a sanitized notification to the front, evicting the oldest entry if full.
     pub fn push(&mut self, notif: SanitizedNotification, timestamp_secs: u64) -> NotificationEntry {
         let id = self.next_id;
@@ -181,6 +303,7 @@ impl NotificationStore {
             delivery: notif.delivery,
             timestamp_secs,
             read: false,
+            direction: MessageDirection::Incoming,
         };
 
         if self.entries.len() >= MAX_NOTIFICATIONS {
@@ -214,6 +337,25 @@ impl NotificationStore {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+#[cfg(unix)]
+fn open_private_file(path: &Path) -> Result<File, std::io::Error> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_private_file(path: &Path) -> Result<File, std::io::Error> {
+    use std::fs::OpenOptions;
+
+    OpenOptions::new().write(true).create_new(true).open(path)
 }
 
 #[cfg(test)]
@@ -304,5 +446,65 @@ mod tests {
             1_700_000_100,
         );
         assert_eq!(next.id, (MAX_NOTIFICATIONS + 6) as u64);
+    }
+
+    #[test]
+    fn persists_and_reloads_ring_buffer_preserving_monotonic_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "clawzero-notif-persist-{}-{}",
+            std::process::id(),
+            NOTIF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("notifications.json");
+
+        let mut store = NotificationStore::new();
+        let e1 = store.push(
+            SanitizedNotification {
+                title: "First".to_string(),
+                body: "Body 1".to_string(),
+                priority: NotificationPriority::Active,
+                delivery: NotificationDelivery::Auto,
+            },
+            1_700_000_001,
+        );
+        let e2 = store.push(
+            SanitizedNotification {
+                title: "Second".to_string(),
+                body: "Body 2".to_string(),
+                priority: NotificationPriority::TimeSensitive,
+                delivery: NotificationDelivery::Overlay,
+            },
+            1_700_000_002,
+        );
+        store.mark_read(e1.id);
+        store.save_atomic(&path).expect("save notifications");
+
+        let mut reloaded = NotificationStore::load_or_default(&path);
+        let list = reloaded.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, e2.id);
+        assert_eq!(list[0].direction, MessageDirection::Incoming);
+        assert!(!list[0].read);
+        assert_eq!(list[1].id, e1.id);
+        assert!(list[1].read);
+
+        // Next pushed ID stays strictly monotonic after reload
+        let e3 = reloaded.push(
+            SanitizedNotification {
+                title: "Third".to_string(),
+                body: String::new(),
+                priority: NotificationPriority::Passive,
+                delivery: NotificationDelivery::System,
+            },
+            1_700_000_003,
+        );
+        assert_eq!(e3.id, e2.id + 1);
+
+        // Corrupt JSON gracefully falls back to empty buffer
+        fs::write(&path, "{not-valid-json").expect("write corrupt");
+        let fallback = NotificationStore::load_or_default(&path);
+        assert!(fallback.list().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

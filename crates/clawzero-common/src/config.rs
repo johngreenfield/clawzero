@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -6,6 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ClawZeroError;
+use crate::identity::DeviceGrant;
+
+/// Maximum number of saved OpenClaw Gateway profiles.
+pub const MAX_GATEWAY_PROFILES: usize = 3;
 
 /// Environment variable overriding the configuration file path.
 pub const CONFIG_PATH_ENV: &str = "CLAWZERO_CONFIG_PATH";
@@ -112,11 +117,67 @@ pub fn next_camera_rotation_preset(current: u16) -> u16 {
     }
 }
 
+/// Saved OpenClaw Gateway profile allowing fast switching (e.g., LAN vs. Tailscale) without re-pairing.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayProfile {
+    pub name: String,
+    pub gateway_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<DeviceGrant>,
+}
+
+impl fmt::Debug for GatewayProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayProfile")
+            .field("name", &self.name)
+            .field("gateway_url", &self.gateway_url)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("tls_fingerprint", &self.tls_fingerprint)
+            .field("grant", &self.grant)
+            .finish()
+    }
+}
+
+/// Derive a concise, human-readable profile name from a Gateway WebSocket URL.
+pub fn derive_profile_name_from_url(gateway_url: &str) -> String {
+    let host = url::Url::parse(gateway_url)
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| {
+            gateway_url
+                .strip_prefix("wss://")
+                .or_else(|| gateway_url.strip_prefix("ws://"))
+                .unwrap_or(gateway_url)
+                .split('/')
+                .next()
+                .unwrap_or("gateway")
+                .to_string()
+        });
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        "gateway".to_string()
+    } else if trimmed.chars().count() <= 24 {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(24).collect()
+    }
+}
+
 /// Persistent user configuration for ClawZero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClawZeroConfig {
     /// Configured OpenClaw Gateway WebSocket URL, if any.
     pub gateway_url: Option<String>,
+    /// Saved Gateway profiles (up to [`MAX_GATEWAY_PROFILES`]).
+    #[serde(default)]
+    pub profiles: Vec<GatewayProfile>,
+    /// Index of the active profile in `profiles`.
+    #[serde(default)]
+    pub active_profile: usize,
     /// Opt-in hardware capabilities exposed to the OpenClaw Gateway.
     #[serde(default)]
     pub capabilities: CapabilityConfig,
@@ -153,6 +214,8 @@ impl Default for ClawZeroConfig {
     fn default() -> Self {
         Self {
             gateway_url: None,
+            profiles: Vec::new(),
+            active_profile: 0,
             capabilities: CapabilityConfig::default(),
             camera_resolution: CameraResolution::default(),
             camera_quality: DEFAULT_CAMERA_QUALITY,
@@ -173,6 +236,49 @@ impl ClawZeroConfig {
         self.hardware
             .camera_rotation
             .unwrap_or(self.camera_rotation)
+    }
+
+    /// Return the currently active [`GatewayProfile`], if any.
+    pub fn active_gateway_profile(&self) -> Option<&GatewayProfile> {
+        self.profiles.get(self.active_profile)
+    }
+
+    /// Migrate a legacy single-gateway config/credential pair into Profile 0 if `profiles` is empty.
+    /// Returns `true` if `profiles` was modified.
+    pub fn migrate_legacy_profile(
+        &mut self,
+        cred_url: Option<&str>,
+        cred_pin: Option<&str>,
+        cred_grant: Option<&DeviceGrant>,
+    ) -> bool {
+        if self.profiles.len() > MAX_GATEWAY_PROFILES {
+            self.profiles.truncate(MAX_GATEWAY_PROFILES);
+        }
+        if !self.profiles.is_empty() {
+            if self.active_profile >= self.profiles.len() {
+                self.active_profile = 0;
+            }
+            return false;
+        }
+        let Some(url) = cred_url
+            .or(self.gateway_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            self.active_profile = 0;
+            return false;
+        };
+        let url_owned = url.to_string();
+        self.profiles.push(GatewayProfile {
+            name: derive_profile_name_from_url(&url_owned),
+            gateway_url: url_owned.clone(),
+            token: None,
+            tls_fingerprint: cred_pin.map(ToString::to_string),
+            grant: cred_grant.cloned(),
+        });
+        self.active_profile = 0;
+        self.gateway_url = Some(url_owned);
+        true
     }
 }
 
@@ -345,6 +451,14 @@ mod tests {
     fn config_round_trips_json() {
         let cfg = ClawZeroConfig {
             gateway_url: Some("wss://gateway.example.ts.net".to_string()),
+            profiles: vec![GatewayProfile {
+                name: "tailscale".to_string(),
+                gateway_url: "wss://gateway.example.ts.net".to_string(),
+                token: Some("tok-secret".to_string()),
+                tls_fingerprint: None,
+                grant: None,
+            }],
+            active_profile: 0,
             capabilities: CapabilityConfig {
                 telemetry_enabled: false,
                 camera_enabled: true,
@@ -394,6 +508,18 @@ mod tests {
         assert!(parsed.notify_chime_enabled);
         assert_eq!(parsed.audio_device, DEFAULT_AUDIO_DEVICE);
         assert!(!parsed.location_enabled);
+        assert!(parsed.profiles.is_empty());
+        assert_eq!(parsed.active_profile, 0);
+
+        let mut migrated = parsed;
+        assert!(migrated.migrate_legacy_profile(None, None, None));
+        assert_eq!(migrated.profiles.len(), 1);
+        assert_eq!(migrated.active_profile, 0);
+        assert_eq!(migrated.profiles[0].name, "openclaw.example.com");
+        assert_eq!(
+            migrated.profiles[0].gateway_url,
+            "wss://openclaw.example.com"
+        );
     }
 
     #[test]
@@ -407,6 +533,8 @@ mod tests {
 
         let cfg = ClawZeroConfig {
             gateway_url: Some("wss://node.example.ts.net".to_string()),
+            profiles: Vec::new(),
+            active_profile: 0,
             capabilities: CapabilityConfig {
                 telemetry_enabled: true,
                 camera_enabled: true,

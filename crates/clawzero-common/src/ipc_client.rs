@@ -6,8 +6,8 @@ use tokio::time::timeout;
 use crate::config::CameraResolution;
 use crate::error::ClawZeroError;
 use crate::ipc::{
-    Capability, DiscoveredGateway, ExpansionCapInfo, IpcEndpoint, IpcRequest, IpcResponse,
-    NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
+    Capability, DiscoveredGateway, ExpansionCapInfo, GatewayProfileSummary, IpcEndpoint,
+    IpcRequest, IpcResponse, NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,7 +92,7 @@ impl IpcClient {
     /// Fetch the current [`NodeStatus`] snapshot from the daemon.
     pub async fn status(&self) -> Result<NodeStatus, ClawZeroError> {
         match self.request(&IpcRequest::Status).await? {
-            IpcResponse::Status(status) => Ok(status),
+            IpcResponse::Status(status) => Ok(*status),
             IpcResponse::Error { code, message } => {
                 Err(ClawZeroError::Ipc(format!("{code}: {message}")))
             }
@@ -115,7 +115,7 @@ impl IpcClient {
             })
             .await?
         {
-            IpcResponse::Status(status) => Ok(status),
+            IpcResponse::Status(status) => Ok(*status),
             IpcResponse::Error { code, message } => {
                 Err(ClawZeroError::Ipc(format!("{code}: {message}")))
             }
@@ -140,7 +140,7 @@ impl IpcClient {
             })
             .await?
         {
-            IpcResponse::Status(status) => Ok(status),
+            IpcResponse::Status(status) => Ok(*status),
             IpcResponse::Error { code, message } => {
                 Err(ClawZeroError::Ipc(format!("{code}: {message}")))
             }
@@ -265,6 +265,86 @@ impl IpcClient {
             }
             other => Err(ClawZeroError::Ipc(format!(
                 "unexpected response to probe_expansion: {other:?}"
+            ))),
+        }
+    }
+
+    /// List all saved Gateway profiles (redacted summaries, up to 3).
+    pub async fn list_profiles(
+        &self,
+    ) -> Result<(Vec<GatewayProfileSummary>, usize), ClawZeroError> {
+        match self.request(&IpcRequest::ListProfiles).await? {
+            IpcResponse::Profiles {
+                profiles,
+                active_profile,
+            } => Ok((profiles, active_profile)),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to list_profiles: {other:?}"
+            ))),
+        }
+    }
+
+    /// Switch the active Gateway profile by index and trigger a clean reconnect.
+    pub async fn switch_profile(&self, index: usize) -> Result<NodeStatus, ClawZeroError> {
+        match self.request(&IpcRequest::SwitchProfile { index }).await? {
+            IpcResponse::Status(status) => Ok(*status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to switch_profile: {other:?}"
+            ))),
+        }
+    }
+
+    /// Save the current Gateway pairing (or explicit URL/name/token) into a profile slot (max 3).
+    pub async fn save_profile(
+        &self,
+        name: Option<String>,
+        gateway_url: Option<String>,
+        token: Option<String>,
+        tls_fingerprint: Option<String>,
+    ) -> Result<(Vec<GatewayProfileSummary>, usize), ClawZeroError> {
+        match self
+            .request(&IpcRequest::SaveProfile {
+                name,
+                gateway_url,
+                token,
+                tls_fingerprint,
+            })
+            .await?
+        {
+            IpcResponse::Profiles {
+                profiles,
+                active_profile,
+            } => Ok((profiles, active_profile)),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to save_profile: {other:?}"
+            ))),
+        }
+    }
+
+    /// Delete a saved Gateway profile by index.
+    pub async fn delete_profile(
+        &self,
+        index: usize,
+    ) -> Result<(Vec<GatewayProfileSummary>, usize), ClawZeroError> {
+        match self.request(&IpcRequest::DeleteProfile { index }).await? {
+            IpcResponse::Profiles {
+                profiles,
+                active_profile,
+            } => Ok((profiles, active_profile)),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to delete_profile: {other:?}"
             ))),
         }
     }

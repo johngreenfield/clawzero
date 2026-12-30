@@ -139,6 +139,15 @@ pub enum NotificationDelivery {
     Auto,
 }
 
+/// Direction of a message stored in the `4:Msgs` ring buffer (ready for CZ-17/18 two-way threads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDirection {
+    #[default]
+    Incoming,
+    Outgoing,
+}
+
 /// A stored `system.notify` notification entry in the daemon's bounded ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationEntry {
@@ -150,6 +159,20 @@ pub struct NotificationEntry {
     /// UTC Unix timestamp in seconds when the notification was received.
     pub timestamp_secs: u64,
     pub read: bool,
+    #[serde(default)]
+    pub direction: MessageDirection,
+}
+
+/// Redacted summary of a saved Gateway profile returned over IPC / CLI (no secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayProfileSummary {
+    pub index: usize,
+    pub name: String,
+    pub gateway_url: String,
+    pub has_token: bool,
+    pub has_grant: bool,
+    pub has_tls_pin: bool,
+    pub active: bool,
 }
 
 /// Snapshot of daemon and device state displayed by `clawzero-ui`.
@@ -183,6 +206,16 @@ pub struct NodeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion_cap: Option<ExpansionCapInfo>,
     pub battery_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wifi_rssi_dbm: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_rss_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
+    #[serde(default)]
+    pub active_profile_index: usize,
+    #[serde(default)]
+    pub profile_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +244,11 @@ impl Default for NodeStatus {
             location_enabled: false,
             expansion_cap: None,
             battery_percent: None,
+            wifi_rssi_dbm: None,
+            daemon_rss_kb: None,
+            active_profile_name: None,
+            active_profile_index: 0,
+            profile_count: 0,
             last_command: None,
             last_command_at: None,
             unread_notifications: 0,
@@ -278,6 +316,23 @@ pub enum IpcRequest {
     },
     ClearNotifications,
     ProbeExpansion,
+    ListProfiles,
+    SwitchProfile {
+        index: usize,
+    },
+    SaveProfile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_fingerprint: Option<String>,
+    },
+    DeleteProfile {
+        index: usize,
+    },
 }
 
 impl std::fmt::Debug for IpcRequest {
@@ -332,6 +387,27 @@ impl std::fmt::Debug for IpcRequest {
                 .finish(),
             Self::ClearNotifications => write!(f, "ClearNotifications"),
             Self::ProbeExpansion => write!(f, "ProbeExpansion"),
+            Self::ListProfiles => write!(f, "ListProfiles"),
+            Self::SwitchProfile { index } => f
+                .debug_struct("SwitchProfile")
+                .field("index", index)
+                .finish(),
+            Self::SaveProfile {
+                name,
+                gateway_url,
+                token,
+                tls_fingerprint,
+            } => f
+                .debug_struct("SaveProfile")
+                .field("name", name)
+                .field("gateway_url", gateway_url)
+                .field("token", &token.as_ref().map(|_| "[REDACTED]"))
+                .field("tls_fingerprint", tls_fingerprint)
+                .finish(),
+            Self::DeleteProfile { index } => f
+                .debug_struct("DeleteProfile")
+                .field("index", index)
+                .finish(),
         }
     }
 }
@@ -341,7 +417,7 @@ impl std::fmt::Debug for IpcRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
     Pong,
-    Status(NodeStatus),
+    Status(Box<NodeStatus>),
     DiscoveredGateways {
         gateways: Vec<DiscoveredGateway>,
     },
@@ -351,6 +427,10 @@ pub enum IpcResponse {
     },
     ExpansionProbe {
         expansion_cap: Option<ExpansionCapInfo>,
+    },
+    Profiles {
+        profiles: Vec<GatewayProfileSummary>,
+        active_profile: usize,
     },
     Ok {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,6 +474,16 @@ mod tests {
             IpcRequest::ListNotifications,
             IpcRequest::MarkNotificationRead { id: 7 },
             IpcRequest::ClearNotifications,
+            IpcRequest::ProbeExpansion,
+            IpcRequest::ListProfiles,
+            IpcRequest::SwitchProfile { index: 1 },
+            IpcRequest::SaveProfile {
+                name: Some("lan".to_string()),
+                gateway_url: Some("ws://192.168.1.50:18789".to_string()),
+                token: None,
+                tls_fingerprint: None,
+            },
+            IpcRequest::DeleteProfile { index: 0 },
         ];
 
         for req in requests {
@@ -404,7 +494,7 @@ mod tests {
 
         let responses = [
             IpcResponse::Pong,
-            IpcResponse::Status(NodeStatus::default()),
+            IpcResponse::Status(Box::default()),
             IpcResponse::Notifications {
                 notifications: vec![NotificationEntry {
                     id: 1,
@@ -414,8 +504,21 @@ mod tests {
                     delivery: NotificationDelivery::Overlay,
                     timestamp_secs: 1_700_000_000,
                     read: false,
+                    direction: MessageDirection::Incoming,
                 }],
                 unread_count: 1,
+            },
+            IpcResponse::Profiles {
+                profiles: vec![GatewayProfileSummary {
+                    index: 0,
+                    name: "lan".to_string(),
+                    gateway_url: "ws://192.168.1.50:18789".to_string(),
+                    has_token: false,
+                    has_grant: true,
+                    has_tls_pin: false,
+                    active: true,
+                }],
+                active_profile: 0,
             },
             IpcResponse::Ok {
                 message: Some("queued".to_string()),

@@ -126,6 +126,10 @@ pub struct DeviceStatusPayload {
     pub rtc: Option<RtcStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expansion_cap: Option<ExpansionCapInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_rss_kb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile_name: Option<String>,
     pub uptime_seconds: f64,
 }
 
@@ -142,6 +146,32 @@ pub fn collect_device_status(hardware: &HardwareOverrides) -> DeviceStatusPayloa
 /// Convenience helper for reading battery percentage for local IPC status snapshots.
 pub fn read_battery_percent(override_path: Option<&str>) -> Option<u8> {
     platform::read_battery_percent(override_path)
+}
+
+/// Convenience helper for reading current Wi-Fi RSSI (dBm) from `/proc/net/wireless` on Linux.
+pub fn read_wifi_rssi_dbm() -> Option<i32> {
+    platform::read_wifi_rssi_dbm()
+}
+
+/// Convenience helper for reading current daemon resident set size (`VmRSS` in KiB) from `/proc/self/status`.
+pub fn read_daemon_rss_kb() -> Option<u64> {
+    platform::read_daemon_rss_kb()
+}
+
+/// Parse `VmRSS:` (in KiB) from Linux `/proc/self/status` contents.
+pub fn parse_proc_self_status_rss_kb(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("VmRSS:") {
+            let mut parts = rest.split_whitespace();
+            if let Some(val) = parts.next() {
+                if let Ok(kb) = val.parse::<u64>() {
+                    return Some(kb);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Map Linux power_supply `status` strings into OpenClaw's battery state enum.
@@ -392,6 +422,8 @@ mod platform {
             network,
             rtc,
             expansion_cap: None,
+            daemon_rss_kb: read_daemon_rss_kb(),
+            active_profile_name: None,
             uptime_seconds,
         }
     }
@@ -399,6 +431,19 @@ mod platform {
     pub fn read_battery_percent(override_path: Option<&str>) -> Option<u8> {
         let dir = discover_battery_dir(override_path)?;
         read_battery_dir(&dir).level_percent
+    }
+
+    pub fn read_wifi_rssi_dbm() -> Option<i32> {
+        std::fs::read_to_string("/proc/net/wireless")
+            .ok()
+            .and_then(|s| parse_proc_net_wireless(&s))
+            .and_then(|(_, rssi)| rssi)
+    }
+
+    pub fn read_daemon_rss_kb() -> Option<u64> {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_proc_self_status_rss_kb(&s))
     }
 
     fn discover_battery_dir(override_path: Option<&str>) -> Option<PathBuf> {
@@ -659,6 +704,8 @@ mod platform {
                 time: Some("2026-12-22T16:30:00Z".to_string()),
             }),
             expansion_cap: None,
+            daemon_rss_kb: Some(4120),
+            active_profile_name: None,
             uptime_seconds: 1234.5,
         }
     }
@@ -668,6 +715,14 @@ mod platform {
             .map(std::path::Path::new)
             .filter(|p| p.is_dir())?;
         read_battery_dir(dir).level_percent
+    }
+
+    pub fn read_wifi_rssi_dbm() -> Option<i32> {
+        Some(-50)
+    }
+
+    pub fn read_daemon_rss_kb() -> Option<u64> {
+        Some(4120)
     }
 }
 
@@ -746,5 +801,19 @@ Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE
         if let Some(pct) = status.battery.level_percent {
             assert!(pct <= 100);
         }
+    }
+
+    #[test]
+    fn parses_cardputer_wireless_and_proc_self_status_rss() {
+        let cp0_wireless = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise\n wlan0: 0000   60.  -50.  -256        0      0      0      0      0        0\n";
+        assert_eq!(
+            parse_proc_net_wireless(cp0_wireless),
+            Some(("wlan0".to_string(), Some(-50)))
+        );
+
+        let proc_status =
+            "Name:\tclawzero-daemon\nVmPeak:\t   74776 kB\nVmRSS:\t    4156 kB\nThreads:\t2\n";
+        assert_eq!(parse_proc_self_status_rss_kb(proc_status), Some(4156));
+        assert_eq!(parse_proc_self_status_rss_kb("Name:\tfoo\n"), None);
     }
 }

@@ -896,6 +896,7 @@ async fn dispatch_node_invoke(
         location_enabled,
         expansion_manager,
         expansion_cap,
+        active_profile_name,
     ) = {
         let mut guard = state.lock().await;
         guard.record_last_command(req.command.clone());
@@ -915,6 +916,7 @@ async fn dispatch_node_invoke(
             cfg.location_enabled,
             guard.expansion_manager(),
             guard.expansion_cap(),
+            cfg.active_gateway_profile().map(|p| p.name.clone()),
         )
     };
 
@@ -958,6 +960,7 @@ async fn dispatch_node_invoke(
             let work = timeout(invoke_timeout, async move {
                 let mut status = collect_device_status(&hardware);
                 status.expansion_cap = expansion_cap;
+                status.active_profile_name = active_profile_name;
                 serde_json::to_string(&status)
             })
             .await;

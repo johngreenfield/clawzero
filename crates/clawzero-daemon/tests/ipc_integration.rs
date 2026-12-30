@@ -289,5 +289,119 @@ async fn notifications_ipc_round_trip_and_event_hook() {
         .await
         .expect("server join")
         .expect("clean shutdown");
+
+    // Restart daemon and verify notifications.json persisted with monotonic IDs
+    let state_restarted = Arc::new(Mutex::new(
+        DaemonState::load(dir.join("config.json"), dir.join("credentials.json"))
+            .expect("reload state"),
+    ));
+    let next_after_restart = {
+        let mut guard = state_restarted.lock().await;
+        guard.push_notification(SanitizedNotification {
+            title: "Post Restart".to_string(),
+            body: "Monotonic check".to_string(),
+            priority: NotificationPriority::Active,
+            delivery: NotificationDelivery::Auto,
+        })
+    };
+    assert_eq!(next_after_restart.id, inserted.id + 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn multi_profile_save_switch_delete_and_persistence_across_restarts() {
+    let dir = temp_test_dir("ipc-profiles");
+    let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
+    let endpoint_cfg = test_endpoint(&dir);
+
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone(), credentials_path.clone()).expect("load state"),
+    ));
+    let server = IpcServer::bind(&endpoint_cfg, Arc::clone(&state))
+        .await
+        .expect("bind server");
+    let bound_ep = server.bound_endpoint();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(async move { server.serve(shutdown_rx).await });
+
+    let client = IpcClient::new(bound_ep);
+
+    // Save 3 profiles (max capacity)
+    let (p1, _) = client
+        .save_profile(
+            Some("lan".to_string()),
+            Some("ws://192.168.1.50:18789".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("save profile 1");
+    assert_eq!(p1.len(), 1);
+
+    let (p2, _) = client
+        .save_profile(
+            Some("tailscale".to_string()),
+            Some("wss://gw.example.ts.net".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("save profile 2");
+    assert_eq!(p2.len(), 2);
+
+    let (p3, _) = client
+        .save_profile(
+            Some("office".to_string()),
+            Some("wss://office.example.com".to_string()),
+            None,
+            None,
+        )
+        .await
+        .expect("save profile 3");
+    assert_eq!(p3.len(), 3);
+
+    // 4th profile must be rejected cleanly
+    assert!(client
+        .save_profile(
+            Some("extra".to_string()),
+            Some("wss://extra.example.com".to_string()),
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+    // Switch to profile 1 ("tailscale")
+    let switched = client.switch_profile(1).await.expect("switch profile");
+    assert_eq!(switched.active_profile_index, 1);
+    assert_eq!(switched.active_profile_name.as_deref(), Some("tailscale"));
+    assert_eq!(
+        switched.gateway_url.as_deref(),
+        Some("wss://gw.example.ts.net")
+    );
+    assert_eq!(switched.profile_count, 3);
+
+    // Delete profile 2 ("office")
+    let (after_del, active) = client.delete_profile(2).await.expect("delete profile");
+    assert_eq!(after_del.len(), 2);
+    assert_eq!(active, 1);
+
+    let _ = shutdown_tx.send(true);
+    server_task
+        .await
+        .expect("server join")
+        .expect("clean shutdown");
+
+    // Verify profiles & active selection persisted across restart
+    let state2 = Arc::new(Mutex::new(
+        DaemonState::load(config_path, credentials_path).expect("reload state"),
+    ));
+    let st2 = state2.lock().await.status_snapshot();
+    assert_eq!(st2.profile_count, 2);
+    assert_eq!(st2.active_profile_index, 1);
+    assert_eq!(st2.active_profile_name.as_deref(), Some("tailscale"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

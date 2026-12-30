@@ -248,6 +248,30 @@ pub async fn run_sim(client: IpcClient) {
                         let _ = tx.send(res).await;
                     });
                 }
+                UiAction::SwitchProfile { index } => {
+                    match action_client.switch_profile(index).await {
+                        Ok(status) => {
+                            let label = status
+                                .active_profile_name
+                                .clone()
+                                .unwrap_or_else(|| format!("profile {}", index + 1));
+                            app.apply_status(status);
+                            app.set_toast(format!("Switched to {label}"));
+                        }
+                        Err(err) => app.set_toast(format!("Switch failed: {err}")),
+                    }
+                }
+                UiAction::SaveCurrentProfile => {
+                    match action_client.save_profile(None, None, None, None).await {
+                        Ok((profiles, _)) => {
+                            app.set_toast(format!("Saved ({}/3 profiles)", profiles.len()));
+                            if let Ok(st) = action_client.status().await {
+                                app.apply_status(st);
+                            }
+                        }
+                        Err(err) => app.set_toast(format!("Save failed: {err}")),
+                    }
+                }
             }
         }
 

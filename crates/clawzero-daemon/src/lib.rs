@@ -10,12 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clawzero_common::config::ClawZeroConfig;
+use clawzero_common::config::{
+    derive_profile_name_from_url, ClawZeroConfig, GatewayProfile, MAX_GATEWAY_PROFILES,
+};
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
-    Capability, ConnectionState, ExpansionCapInfo, IpcEndpoint, IpcRequest, IpcResponse,
-    NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
+    Capability, ConnectionState, ExpansionCapInfo, GatewayProfileSummary, IpcEndpoint, IpcRequest,
+    IpcResponse, NodeStatus, NotificationEntry, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
@@ -28,7 +30,8 @@ use crate::audio::{select_notification_chime, AudioEngine};
 use crate::expansion::ExpansionManager;
 use crate::gateway::GatewayCommand;
 use crate::notifications::{
-    now_unix_secs, NotificationEvent, NotificationStore, SanitizedNotification,
+    notifications_path_for_config, now_unix_secs, NotificationEvent, NotificationStore,
+    SanitizedNotification,
 };
 
 /// Shared runtime state owned by `clawzero-daemon`.
@@ -38,6 +41,7 @@ pub struct DaemonState {
     config_path: PathBuf,
     credentials: CredentialStore,
     credentials_path: PathBuf,
+    notifications_path: PathBuf,
     started_at: Instant,
     connection_state: ConnectionState,
     status_message: Option<String>,
@@ -52,25 +56,34 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    /// Load persisted config and Ed25519 credentials (creating defaults if absent).
+    /// Load persisted config, Ed25519 credentials, and notification ring buffer (creating defaults if absent).
     pub fn load(config_path: PathBuf, credentials_path: PathBuf) -> Result<Self, ClawZeroError> {
-        let config = ClawZeroConfig::load(&config_path)?;
-        if !config_path.exists() {
+        let config_existed = config_path.exists();
+        let mut config = ClawZeroConfig::load(&config_path)?;
+        let credentials = CredentialStore::load_or_create(&credentials_path)?;
+        let migrated = config.migrate_legacy_profile(
+            credentials.gateway_url.as_deref(),
+            credentials.tls_fingerprint.as_deref(),
+            credentials.grant.as_ref(),
+        );
+        if !config_existed || migrated {
             config.save_atomic(&config_path)?;
         }
-        let credentials = CredentialStore::load_or_create(&credentials_path)?;
+        let notifications_path = notifications_path_for_config(&config_path);
+        let notifications = NotificationStore::load_or_default(&notifications_path);
         let (notification_tx, _) = broadcast::channel(16);
         Ok(Self {
             config,
             config_path,
             credentials,
             credentials_path,
+            notifications_path,
             started_at: Instant::now(),
             connection_state: ConnectionState::Disconnected,
             status_message: None,
             last_command: None,
             last_command_at: None,
-            notifications: NotificationStore::new(),
+            notifications,
             notification_tx,
             audio: AudioEngine::new(),
             expansion: ExpansionManager::new(),
@@ -132,6 +145,11 @@ impl DaemonState {
             battery_percent: telemetry::read_battery_percent(
                 self.config.hardware.power_supply_path.as_deref(),
             ),
+            wifi_rssi_dbm: telemetry::read_wifi_rssi_dbm(),
+            daemon_rss_kb: telemetry::read_daemon_rss_kb(),
+            active_profile_name: self.config.active_gateway_profile().map(|p| p.name.clone()),
+            active_profile_index: self.config.active_profile,
+            profile_count: self.config.profiles.len(),
             last_command: self.last_command.clone(),
             last_command_at: self.last_command_at,
             unread_notifications: self.notifications.unread_count(),
@@ -173,10 +191,34 @@ impl DaemonState {
         self.last_command_at = Some(now_unix_secs());
     }
 
-    /// Store an incoming `system.notify` notification and notify internal subscribers.
+    /// Build redacted summaries of all saved Gateway profiles for IPC / CLI.
+    pub fn profile_summaries(&self) -> Vec<GatewayProfileSummary> {
+        self.config
+            .profiles
+            .iter()
+            .enumerate()
+            .map(|(index, p)| GatewayProfileSummary {
+                index,
+                name: p.name.clone(),
+                gateway_url: p.gateway_url.clone(),
+                has_token: p.token.is_some(),
+                has_grant: p.grant.is_some(),
+                has_tls_pin: p.tls_fingerprint.is_some(),
+                active: index == self.config.active_profile,
+            })
+            .collect()
+    }
+
+    /// Store an incoming `system.notify` notification, persist atomically, and notify internal subscribers.
     pub fn push_notification(&mut self, notif: SanitizedNotification) -> NotificationEntry {
         let ts = now_unix_secs();
         let entry = self.notifications.push(notif, ts);
+        if let Err(err) = self.notifications.save_atomic(&self.notifications_path) {
+            eprintln!(
+                "clawzero-daemon: failed to persist {}: {err}",
+                self.notifications_path.display()
+            );
+        }
         let _ = self.notification_tx.send(NotificationEvent {
             id: entry.id,
             title: entry.title.clone(),
@@ -187,10 +229,18 @@ impl DaemonState {
         entry
     }
 
-    /// Atomically persist a post-approval Gateway `deviceToken` grant (`0600`).
+    /// Atomically persist a post-approval Gateway `deviceToken` grant (`0600`) and sync active profile.
     pub fn persist_device_grant(&mut self, grant: DeviceGrant) -> Result<(), ClawZeroError> {
-        self.credentials.grant = Some(grant);
-        self.credentials.save_atomic(&self.credentials_path)
+        self.credentials.grant = Some(grant.clone());
+        self.credentials.save_atomic(&self.credentials_path)?;
+        let active_idx = self.config.active_profile;
+        if let Some(prof) = self.config.profiles.get_mut(active_idx) {
+            if self.credentials.gateway_url.as_deref() == Some(prof.gateway_url.as_str()) {
+                prof.grant = Some(grant);
+                let _ = self.config.save_atomic(&self.config_path);
+            }
+        }
+        Ok(())
     }
 
     fn send_gateway_cmd(&self, cmd: GatewayCommand) {
@@ -252,7 +302,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::Status => {
             let guard = state.lock().await;
-            IpcResponse::Status(guard.status_snapshot())
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
         }
         IpcRequest::DiscoverGateways { timeout_ms } => {
             let dur = Duration::from_millis(timeout_ms.unwrap_or(2_500).clamp(500, 5_000));
@@ -307,7 +357,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             if advertised_changed {
                 guard.send_gateway_cmd(GatewayCommand::Reconnect);
             }
-            IpcResponse::Status(guard.status_snapshot())
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
         }
         IpcRequest::SetCameraSettings {
             resolution,
@@ -351,7 +401,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 };
             }
             // Camera settings do not change advertised Gateway capabilities, so no reconnect is needed.
-            IpcResponse::Status(guard.status_snapshot())
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
         }
         IpcRequest::StartPairing {
             setup_code,
@@ -431,6 +481,46 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                     requested_pin
                 };
 
+            // Keep the active Gateway profile synchronized with the active pairing target.
+            if let Some(existing_idx) = guard
+                .config
+                .profiles
+                .iter()
+                .position(|p| p.gateway_url == resolved_url)
+            {
+                guard.config.active_profile = existing_idx;
+                let prof = &mut guard.config.profiles[existing_idx];
+                prof.tls_fingerprint = effective_pin.clone();
+                if shared_token.is_some() {
+                    prof.token = shared_token.clone();
+                }
+                if url_changed || bootstrap_token.is_some() {
+                    prof.grant = None;
+                }
+            } else if guard.config.profiles.len() < MAX_GATEWAY_PROFILES {
+                let new_idx = guard.config.profiles.len();
+                guard.config.profiles.push(GatewayProfile {
+                    name: derive_profile_name_from_url(&resolved_url),
+                    gateway_url: resolved_url.clone(),
+                    token: shared_token.clone(),
+                    tls_fingerprint: effective_pin.clone(),
+                    grant: None,
+                });
+                guard.config.active_profile = new_idx;
+            } else {
+                let idx = guard
+                    .config
+                    .active_profile
+                    .min(guard.config.profiles.len() - 1);
+                guard.config.profiles[idx] = GatewayProfile {
+                    name: derive_profile_name_from_url(&resolved_url),
+                    gateway_url: resolved_url.clone(),
+                    token: shared_token.clone(),
+                    tls_fingerprint: effective_pin.clone(),
+                    grant: None,
+                };
+            }
+
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
                 return IpcResponse::Error {
                     code: "config_save_failed".to_string(),
@@ -501,7 +591,9 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
         }
         IpcRequest::MarkNotificationRead { id } => {
             let mut guard = state.lock().await;
-            guard.notifications.mark_read(id);
+            if guard.notifications.mark_read(id) {
+                let _ = guard.notifications.save_atomic(&guard.notifications_path);
+            }
             IpcResponse::Notifications {
                 notifications: guard.notifications.list(),
                 unread_count: guard.notifications.unread_count(),
@@ -510,6 +602,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
         IpcRequest::ClearNotifications => {
             let mut guard = state.lock().await;
             guard.notifications.clear();
+            let _ = guard.notifications.save_atomic(&guard.notifications_path);
             IpcResponse::Notifications {
                 notifications: Vec::new(),
                 unread_count: 0,
@@ -520,6 +613,178 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             let cap = mgr.probe_expansion_caps().await;
             state.lock().await.set_expansion_cap(cap.clone());
             IpcResponse::ExpansionProbe { expansion_cap: cap }
+        }
+        IpcRequest::ListProfiles => {
+            let guard = state.lock().await;
+            IpcResponse::Profiles {
+                profiles: guard.profile_summaries(),
+                active_profile: guard.config.active_profile,
+            }
+        }
+        IpcRequest::SwitchProfile { index } => {
+            let mut guard = state.lock().await;
+            let Some(profile) = guard.config.profiles.get(index).cloned() else {
+                return IpcResponse::Error {
+                    code: "profile_not_found".to_string(),
+                    message: format!("profile index {index} does not exist"),
+                };
+            };
+            guard.config.active_profile = index;
+            guard.config.gateway_url = Some(profile.gateway_url.clone());
+            guard.credentials.gateway_url = Some(profile.gateway_url.clone());
+            guard.credentials.tls_fingerprint = profile.tls_fingerprint.clone();
+            guard.credentials.grant = profile.grant.clone();
+
+            if let Err(err) = guard.config.save_atomic(&guard.config_path) {
+                return IpcResponse::Error {
+                    code: "config_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+            if let Err(err) = guard.credentials.save_atomic(&guard.credentials_path) {
+                return IpcResponse::Error {
+                    code: "credentials_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+
+            guard.send_gateway_cmd(GatewayCommand::StartPairing {
+                gateway_url: profile.gateway_url,
+                bootstrap_token: None,
+                shared_token: profile.token,
+                tls_fingerprint: profile.tls_fingerprint,
+            });
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
+        }
+        IpcRequest::SaveProfile {
+            name,
+            gateway_url,
+            token,
+            tls_fingerprint,
+        } => {
+            let mut guard = state.lock().await;
+            let target_url = if let Some(url) = gateway_url {
+                match validate_gateway_url(&url) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            code: "invalid_gateway_url".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                }
+            } else if let Some(current) = guard.saved_gateway_url() {
+                current
+            } else {
+                return IpcResponse::Error {
+                    code: "missing_gateway_url".to_string(),
+                    message: "no active Gateway URL to save".to_string(),
+                };
+            };
+
+            let clean_pin = match tls_fingerprint {
+                Some(ref fp) if !fp.trim().is_empty() => match normalize_tls_fingerprint(fp) {
+                    Ok(norm) => Some(norm),
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            code: "invalid_tls_fingerprint".to_string(),
+                            message: err.to_string(),
+                        };
+                    }
+                },
+                _ => {
+                    if guard.credentials.gateway_url.as_deref() == Some(target_url.as_str()) {
+                        guard.credentials.tls_fingerprint.clone()
+                    } else {
+                        None
+                    }
+                }
+            };
+            let inherited_grant =
+                if guard.credentials.gateway_url.as_deref() == Some(target_url.as_str()) {
+                    guard.credentials.grant.clone()
+                } else {
+                    None
+                };
+            let prof_name = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| derive_profile_name_from_url(&target_url));
+            let clean_tok = token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+
+            if let Some(existing) = guard
+                .config
+                .profiles
+                .iter_mut()
+                .find(|p| p.gateway_url == target_url)
+            {
+                existing.name = prof_name;
+                if clean_tok.is_some() {
+                    existing.token = clean_tok;
+                }
+                if clean_pin.is_some() {
+                    existing.tls_fingerprint = clean_pin;
+                }
+                if inherited_grant.is_some() {
+                    existing.grant = inherited_grant;
+                }
+            } else {
+                if guard.config.profiles.len() >= MAX_GATEWAY_PROFILES {
+                    return IpcResponse::Error {
+                        code: "profiles_full".to_string(),
+                        message: format!(
+                            "maximum of {MAX_GATEWAY_PROFILES} saved profiles reached; delete one first"
+                        ),
+                    };
+                }
+                guard.config.profiles.push(GatewayProfile {
+                    name: prof_name,
+                    gateway_url: target_url,
+                    token: clean_tok,
+                    tls_fingerprint: clean_pin,
+                    grant: inherited_grant,
+                });
+            }
+
+            if let Err(err) = guard.config.save_atomic(&guard.config_path) {
+                return IpcResponse::Error {
+                    code: "config_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+            IpcResponse::Profiles {
+                profiles: guard.profile_summaries(),
+                active_profile: guard.config.active_profile,
+            }
+        }
+        IpcRequest::DeleteProfile { index } => {
+            let mut guard = state.lock().await;
+            if index >= guard.config.profiles.len() {
+                return IpcResponse::Error {
+                    code: "profile_not_found".to_string(),
+                    message: format!("profile index {index} does not exist"),
+                };
+            }
+            guard.config.profiles.remove(index);
+            if guard.config.profiles.is_empty() {
+                guard.config.active_profile = 0;
+            } else if guard.config.active_profile >= guard.config.profiles.len() {
+                guard.config.active_profile = guard.config.profiles.len() - 1;
+            } else if index < guard.config.active_profile {
+                guard.config.active_profile -= 1;
+            }
+            if let Err(err) = guard.config.save_atomic(&guard.config_path) {
+                return IpcResponse::Error {
+                    code: "config_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+            IpcResponse::Profiles {
+                profiles: guard.profile_summaries(),
+                active_profile: guard.config.active_profile,
+            }
         }
     }
 }

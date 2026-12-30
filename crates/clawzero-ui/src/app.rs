@@ -96,6 +96,10 @@ pub enum UiAction {
     },
     ClearNotifications,
     ProbeExpansion,
+    SwitchProfile {
+        index: usize,
+    },
+    SaveCurrentProfile,
     Quit,
 }
 
@@ -137,6 +141,7 @@ pub const CONNECT_MENU_ITEMS: &[&str] = &[
     "Scan QR (openclaw qr)",
     "Discover LAN (mDNS)",
     "Manual URL Entry",
+    "Switch / Save Profile",
     "Disconnect / Unpair",
 ];
 
@@ -173,6 +178,7 @@ pub struct AppState {
     pub msgs_scroll: usize,
     pub active_message_id: Option<u64>,
     pub detail_scroll: usize,
+    pub show_help: bool,
     pub modal: ConnectModal,
     pub toast: Option<String>,
 }
@@ -198,6 +204,7 @@ impl AppState {
             msgs_scroll: 0,
             active_message_id: None,
             detail_scroll: 0,
+            show_help: false,
             modal: ConnectModal::None,
             toast: None,
         }
@@ -338,6 +345,23 @@ impl AppState {
 
     /// Process a single [`UiEvent`] and return the resulting [`UiAction`].
     pub fn handle_event(&mut self, raw_ev: UiEvent) -> UiAction {
+        // Keymap cheat-sheet overlay (`H` / `?`), guarded so text input modals type literally.
+        if !self.is_text_input_active() {
+            if self.show_help {
+                if matches!(
+                    raw_ev,
+                    UiEvent::Back | UiEvent::Select | UiEvent::Char('h' | 'H' | '?')
+                ) {
+                    self.show_help = false;
+                }
+                return UiAction::None;
+            }
+            if matches!(raw_ev, UiEvent::Char('h' | 'H' | '?')) {
+                self.show_help = true;
+                return UiAction::None;
+            }
+        }
+
         // Cardputer Zero no-Fn keyboard ergonomics:
         // When no text input modal is focused, bare F/X/Z/C map to Up/Down/Left/Right.
         let ev = if !self.is_text_input_active() {
@@ -516,6 +540,30 @@ impl AppState {
                     UiAction::None
                 }
                 3 => {
+                    let count = self.status.as_ref().map(|s| s.profile_count).unwrap_or(0);
+                    let active = self
+                        .status
+                        .as_ref()
+                        .map(|s| s.active_profile_index)
+                        .unwrap_or(0);
+                    if count >= 2 {
+                        let next = (active + 1) % count;
+                        self.set_toast(format!("Switching to profile {}...", next + 1));
+                        UiAction::SwitchProfile { index: next }
+                    } else if self
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.gateway_url.as_ref())
+                        .is_some()
+                    {
+                        self.set_toast("Saving profile slot...");
+                        UiAction::SaveCurrentProfile
+                    } else {
+                        self.set_toast("Pair a Gateway first");
+                        UiAction::None
+                    }
+                }
+                4 => {
                     self.modal = ConnectModal::ConfirmDisconnect {
                         forget_selected: false,
                     };
@@ -897,7 +945,7 @@ pub fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clawzero_common::ipc::{NotificationDelivery, NotificationPriority};
+    use clawzero_common::ipc::{MessageDirection, NotificationDelivery, NotificationPriority};
     use clawzero_common::transport::encode_pairing_setup_code;
 
     #[test]
@@ -955,6 +1003,7 @@ mod tests {
                 delivery: NotificationDelivery::Overlay,
                 timestamp_secs: 1_700_000_020,
                 read: false,
+                direction: MessageDirection::Incoming,
             },
             NotificationEntry {
                 id: 1,
@@ -964,6 +1013,7 @@ mod tests {
                 delivery: NotificationDelivery::System,
                 timestamp_secs: 1_700_000_010,
                 read: false,
+                direction: MessageDirection::Incoming,
             },
         ]);
         assert_eq!(app.unread_notifications(), 2);
@@ -1264,7 +1314,7 @@ mod tests {
     fn disconnect_modal_supports_disconnect_and_forget() {
         let mut app = AppState::new();
         app.screen = Screen::Connect;
-        app.connect_index = 3;
+        app.connect_index = 4;
         app.handle_event(UiEvent::Select);
         assert!(matches!(
             app.modal,
@@ -1279,5 +1329,57 @@ mod tests {
             UiAction::Disconnect { forget: true }
         );
         assert_eq!(app.modal, ConnectModal::None);
+    }
+
+    #[test]
+    fn help_overlay_toggles_and_respects_text_input_guard() {
+        let mut app = AppState::new();
+        assert!(!app.show_help);
+
+        // Press 'h' outside text input -> opens help overlay
+        assert_eq!(app.handle_event(UiEvent::Char('h')), UiAction::None);
+        assert!(app.show_help);
+
+        // ESC dismisses help overlay WITHOUT quitting
+        assert_eq!(app.handle_event(UiEvent::Back), UiAction::None);
+        assert!(!app.show_help);
+
+        // Press '?' -> opens help overlay; Enter dismisses it
+        assert_eq!(app.handle_event(UiEvent::Char('?')), UiAction::None);
+        assert!(app.show_help);
+        assert_eq!(app.handle_event(UiEvent::Select), UiAction::None);
+        assert!(!app.show_help);
+
+        // Inside Manual URL text input, 'h' and '?' type literally and NEVER open help
+        app.screen = Screen::Connect;
+        app.connect_index = 2;
+        app.handle_event(UiEvent::Select);
+        assert!(app.is_text_input_active());
+        app.handle_event(UiEvent::Char('h'));
+        app.handle_event(UiEvent::Char('?'));
+        assert!(!app.show_help);
+        if let ConnectModal::ManualUrl { ref buffer, .. } = app.modal {
+            assert!(buffer.ends_with("h?"));
+        } else {
+            panic!("expected ManualUrl modal");
+        }
+    }
+
+    #[test]
+    fn connect_screen_cycles_saved_profiles() {
+        let mut app = AppState::new();
+        app.apply_status(NodeStatus {
+            gateway_url: Some("ws://192.168.1.50:18789".to_string()),
+            active_profile_name: Some("lan".to_string()),
+            active_profile_index: 0,
+            profile_count: 2,
+            ..NodeStatus::default()
+        });
+        app.screen = Screen::Connect;
+        app.connect_index = 3; // Switch / Save Profile
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SwitchProfile { index: 1 }
+        );
     }
 }

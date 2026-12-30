@@ -49,6 +49,10 @@ pub fn render_app(state: &AppState, canvas: &mut Canvas) {
         Screen::Messages => draw_messages_screen(state, canvas),
     }
 
+    if state.show_help {
+        draw_help_overlay(canvas);
+    }
+
     draw_footer_bar(state, canvas);
 }
 
@@ -190,7 +194,36 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
         .unwrap_or_else(|| "--".to_string());
 
     let uptime = format_uptime(st.uptime_secs);
-    let last_cmd = st.last_command.as_deref().unwrap_or("(none)");
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last_cmd = match (st.last_command.as_deref(), st.last_command_at) {
+        (Some(cmd), Some(ts)) => format!("{cmd} ({})", format_age(now_secs, ts)),
+        (Some(cmd), None) => cmd.to_string(),
+        _ => "(none)".to_string(),
+    };
+    let state_line = match st.active_profile_name.as_deref() {
+        Some(prof) if st.profile_count > 1 => {
+            format!(
+                "{state_str} [{}/{} {}]",
+                st.active_profile_index + 1,
+                st.profile_count,
+                truncate_str(prof, 14)
+            )
+        }
+        Some(prof) => format!("{state_str} [{}]", truncate_str(prof, 18)),
+        None => state_str.to_string(),
+    };
+    let rss_part = match st.daemon_rss_kb {
+        Some(kb) => format!("{:.1}M", (kb as f64) / 1024.0),
+        None => "--M".to_string(),
+    };
+    let rssi_part = match st.wifi_rssi_dbm {
+        Some(dbm) => format!("{dbm}dBm"),
+        None => "--dBm".to_string(),
+    };
+    let sys_line = format!("{uptime}  {rss_part}  {rssi_part}");
     let cap_str = match st.expansion_cap.as_ref() {
         Some(cap) => cap
             .name
@@ -201,12 +234,12 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
     };
 
     let rows = [
-        ("State:", state_str.to_string()),
-        ("Gateway:", truncate_str(&gw_host, 36)),
-        ("Device:", dev_id),
-        ("Uptime:", format!("{uptime}  v{}", st.daemon_version)),
-        ("LastCmd:", truncate_str(last_cmd, 36)),
-        ("Cap:", truncate_str(&cap_str, 36)),
+        ("State:", truncate_str(&state_line, 40)),
+        ("Gateway:", truncate_str(&gw_host, 40)),
+        ("Device:", format!("{dev_id}  v{}", st.daemon_version)),
+        ("Sys:", truncate_str(&sys_line, 40)),
+        ("LastCmd:", truncate_str(&last_cmd, 40)),
+        ("Cap:", truncate_str(&cap_str, 40)),
     ];
 
     let mut y = 22;
@@ -246,15 +279,31 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
 
 fn draw_connect_screen(state: &AppState, canvas: &mut Canvas) {
     let title_style = MonoTextStyle::new(&FONT_6X10, TEXT_MUTED);
+    let small_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
     let _ = Text::with_baseline(
         "Connect & Pair",
-        Point::new(8, 24),
+        Point::new(8, 22),
         title_style,
         Baseline::Top,
     )
     .draw(canvas);
 
-    let mut y = 40;
+    if let Some(ref st) = state.status {
+        if let Some(ref prof) = st.active_profile_name {
+            let tag = format!(
+                "[{}/{} {}]",
+                st.active_profile_index + 1,
+                st.profile_count.max(1),
+                truncate_str(prof, 18)
+            );
+            let x = (DISPLAY_WIDTH as i32) - 8 - (tag.len() as i32) * 5;
+            let _ =
+                Text::with_baseline(&tag, Point::new(x.max(100), 24), small_style, Baseline::Top)
+                    .draw(canvas);
+        }
+    }
+
+    let mut y = 37;
     for (idx, item) in CONNECT_MENU_ITEMS.iter().enumerate() {
         let selected = idx == state.connect_index;
         if selected {
@@ -274,14 +323,14 @@ fn draw_connect_screen(state: &AppState, canvas: &mut Canvas) {
             Baseline::Top,
         )
         .draw(canvas);
-        y += 20;
+        y += 19;
     }
 
     if let Some(ref toast) = state.toast {
         let toast_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
         let _ = Text::with_baseline(
             &truncate_str(toast, 58),
-            Point::new(8, 134),
+            Point::new(8, 138),
             toast_style,
             Baseline::Top,
         )
@@ -1121,6 +1170,45 @@ fn draw_alert_box(canvas: &mut Canvas, y: i32, border: Rgb565, title: &str, body
     .draw(canvas);
 }
 
+fn draw_help_overlay(canvas: &mut Canvas) {
+    let rect = Rectangle::new(Point::new(14, 22), Size::new(DISPLAY_WIDTH - 28, 128));
+    let box_style = PrimitiveStyleBuilder::new()
+        .fill_color(PANEL_BG)
+        .stroke_color(ACCENT_CYAN)
+        .stroke_width(1)
+        .build();
+    let _ = rect.into_styled(box_style).draw(canvas);
+
+    let title_style = MonoTextStyle::new(&FONT_6X10, ACCENT_CYAN);
+    let key_style = MonoTextStyle::new(&FONT_5X8, BADGE_PAIRING);
+    let desc_style = MonoTextStyle::new(&FONT_5X8, TEXT_PRIMARY);
+
+    let _ = Text::with_baseline(
+        "Keymap Cheat-Sheet",
+        Point::new(22, 28),
+        title_style,
+        Baseline::Top,
+    )
+    .draw(canvas);
+
+    let entries = [
+        ("1-4", "Jump to Tab (Stat/Conn/Caps/Msgs)"),
+        ("Z / C", "Previous / Next Tab"),
+        ("F / X", "Move Selection / Scroll Body"),
+        ("Enter", "Select / Toggle / Open Message"),
+        ("Del", "Clear All Messages (on 4:Msgs)"),
+        ("H / ?", "Toggle This Keymap Help"),
+        ("ESC", "Back / Dismiss / Exit to Launcher"),
+    ];
+
+    let mut y = 45;
+    for (k, d) in entries {
+        let _ = Text::with_baseline(k, Point::new(24, y), key_style, Baseline::Top).draw(canvas);
+        let _ = Text::with_baseline(d, Point::new(62, y), desc_style, Baseline::Top).draw(canvas);
+        y += 14;
+    }
+}
+
 fn draw_footer_bar(state: &AppState, canvas: &mut Canvas) {
     let _ = Rectangle::new(Point::new(0, FOOTER_Y), Size::new(DISPLAY_WIDTH, FOOTER_H))
         .into_styled(PrimitiveStyle::with_fill(BAR_BG))
@@ -1132,21 +1220,25 @@ fn draw_footer_bar(state: &AppState, canvas: &mut Canvas) {
     .into_styled(PrimitiveStyle::with_stroke(BORDER_COLOR, 1))
     .draw(canvas);
 
-    let hint = match state.modal {
-        ConnectModal::ManualUrl { .. } | ConnectModal::QrPaste { .. } => {
-            "Type text   Enter:Submit   Bksp:Del   ESC:Back"
-        }
-        ConnectModal::ConfirmQr { .. } => "Enter:Confirm Pair   ESC:Cancel",
-        ConnectModal::MdnsDiscover { .. } => "F/X:Move   Enter:Inspect   ESC:Cancel",
-        ConnectModal::ConfirmMdns { .. } => "Optional token   Enter:Confirm   ESC:Cancel",
-        ConnectModal::ConfirmDisconnect { .. } => "F/X:Option   Enter:Confirm   ESC:Cancel",
-        ConnectModal::None => match state.screen {
-            Screen::Messages if state.active_message_id.is_some() => {
-                "F/X:Scroll   ESC:Back to Messages"
+    let hint = if state.show_help {
+        "Press ESC, H, ?, or Enter to close help"
+    } else {
+        match state.modal {
+            ConnectModal::ManualUrl { .. } | ConnectModal::QrPaste { .. } => {
+                "Type text   Enter:Submit   Bksp:Del   ESC:Back"
             }
-            Screen::Messages => "Z/C:Tab F/X:Sel Enter:Open Del:Clr ESC:Exit",
-            _ => "Z/C:Tab  F/X:Move  Enter:Sel  ESC:Exit",
-        },
+            ConnectModal::ConfirmQr { .. } => "Enter:Confirm Pair   ESC:Cancel",
+            ConnectModal::MdnsDiscover { .. } => "F/X:Move   Enter:Inspect   ESC:Cancel",
+            ConnectModal::ConfirmMdns { .. } => "Optional token   Enter:Confirm   ESC:Cancel",
+            ConnectModal::ConfirmDisconnect { .. } => "F/X:Option   Enter:Confirm   ESC:Cancel",
+            ConnectModal::None => match state.screen {
+                Screen::Messages if state.active_message_id.is_some() => {
+                    "F/X:Scroll   ESC:Back to Messages"
+                }
+                Screen::Messages => "Z/C:Tab F/X:Sel Enter:Open Del:Clr H:Help",
+                _ => "Z/C:Tab F/X:Move Enter:Sel H:Help ESC:Exit",
+            },
+        }
     };
     let style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
     let _ =
@@ -1238,12 +1330,18 @@ mod tests {
             delivery: clawzero_common::ipc::NotificationDelivery::Overlay,
             timestamp_secs: 1_700_000_000,
             read: false,
+            direction: clawzero_common::ipc::MessageDirection::Incoming,
         }]);
         state.screen = Screen::Messages;
         render_app(&state, &mut canvas);
         assert!(canvas.non_zero_pixels() > 100);
 
         state.active_message_id = Some(1);
+        render_app(&state, &mut canvas);
+        assert!(canvas.non_zero_pixels() > 100);
+
+        // Also verify help overlay renders cleanly without panic
+        state.show_help = true;
         render_app(&state, &mut canvas);
         assert!(canvas.non_zero_pixels() > 100);
     }
@@ -1299,6 +1397,7 @@ mod tests {
                 delivery: clawzero_common::ipc::NotificationDelivery::Overlay,
                 timestamp_secs: now_secs.saturating_sub(45),
                 read: false,
+                direction: clawzero_common::ipc::MessageDirection::Incoming,
             },
             clawzero_common::ipc::NotificationEntry {
                 id: 2,
@@ -1308,6 +1407,7 @@ mod tests {
                 delivery: clawzero_common::ipc::NotificationDelivery::Auto,
                 timestamp_secs: now_secs.saturating_sub(420),
                 read: false,
+                direction: clawzero_common::ipc::MessageDirection::Incoming,
             },
             clawzero_common::ipc::NotificationEntry {
                 id: 1,
@@ -1317,6 +1417,7 @@ mod tests {
                 delivery: clawzero_common::ipc::NotificationDelivery::System,
                 timestamp_secs: now_secs.saturating_sub(3_900),
                 read: true,
+                direction: clawzero_common::ipc::MessageDirection::Incoming,
             },
         ]);
 

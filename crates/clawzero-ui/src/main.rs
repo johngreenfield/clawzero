@@ -85,6 +85,78 @@ async fn main() {
                     std::process::exit(1);
                 }
             },
+            "--profiles" => match client.list_profiles().await {
+                Ok((profiles, _active)) => {
+                    let pretty = serde_json::to_string_pretty(&profiles).unwrap_or_default();
+                    println!("{pretty}");
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC list_profiles failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--switch-profile" => {
+                let Some(selector) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --switch-profile <index|name>");
+                    std::process::exit(2);
+                };
+                let target_index = if let Ok(idx) = selector.trim().parse::<usize>() {
+                    idx
+                } else {
+                    match client.list_profiles().await {
+                        Ok((profiles, _)) => {
+                            let needle = selector.trim().to_ascii_lowercase();
+                            match profiles
+                                .iter()
+                                .find(|p| p.name.to_ascii_lowercase() == needle)
+                            {
+                                Some(p) => p.index,
+                                None => {
+                                    eprintln!("No saved profile named '{selector}'");
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("IPC list_profiles failed: {err}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+                match client.switch_profile(target_index).await {
+                    Ok(status) => {
+                        let pretty = serde_json::to_string_pretty(&status).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC switch_profile failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--delete-profile" => {
+                let Some(idx_arg) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --delete-profile <index>");
+                    std::process::exit(2);
+                };
+                let Ok(index) = idx_arg.trim().parse::<usize>() else {
+                    eprintln!("Invalid profile index '{idx_arg}'");
+                    std::process::exit(2);
+                };
+                match client.delete_profile(index).await {
+                    Ok((profiles, _)) => {
+                        let pretty = serde_json::to_string_pretty(&profiles).unwrap_or_default();
+                        println!("{pretty}");
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC delete_profile failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--pair" => {
                 let Some(target) = args.get(2) else {
                     eprintln!("Usage: clawzero-ui --pair <setup-code-or-url> [--token <token>]");
@@ -258,7 +330,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
                 );
                 std::process::exit(2);
             }
