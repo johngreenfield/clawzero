@@ -8,8 +8,21 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+/// Generate a fresh RFC 4122 UUID v4 string using OS cryptographic randomness (zero extra crates).
+pub fn generate_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    OsRng.fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant 1 (RFC 4122)
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
 
 use crate::error::ClawZeroError;
 
@@ -260,6 +273,8 @@ pub struct CredentialStore {
     pub tls_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant: Option<DeviceGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_device_token: Option<String>,
 }
 
 impl fmt::Debug for CredentialStore {
@@ -272,6 +287,10 @@ impl fmt::Debug for CredentialStore {
             .field("gateway_url", &self.gateway_url)
             .field("tls_fingerprint", &self.tls_fingerprint)
             .field("grant", &self.grant)
+            .field(
+                "operator_device_token",
+                &self.operator_device_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -335,6 +354,7 @@ impl CredentialStore {
             gateway_url: None,
             tls_fingerprint: None,
             grant: None,
+            operator_device_token: None,
         }
     }
 

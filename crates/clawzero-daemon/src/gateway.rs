@@ -6,14 +6,13 @@ use std::time::{Duration, Instant};
 
 use clawzero_common::error::ClawZeroError;
 use clawzero_common::identity::{DeviceAuthPayloadV3, DeviceGrant, OPENCLAW_PROTOCOL_VERSION};
-use clawzero_common::ipc::{ConnectionState, NotificationPriority};
+use clawzero_common::ipc::ConnectionState;
 use clawzero_common::protocol::{
-    build_agent_request_frame, build_chat_subscribe_frame, build_node_capabilities_from_config,
-    detect_device_token_rejected, detect_pairing_required, ConnectAuth, ConnectChallengePayload,
-    ConnectClientInfo, ConnectParams, EventFrame, GatewayFrame, HelloOkPayload, NodeInvokeError,
-    NodeInvokeRequest, NodeInvokeResultParams, RequestFrame, ResponseFrame,
-    GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE, GATEWAY_ROLE_NODE,
-    MAX_AUDIO_INVOKE_RESULT_BYTES, MAX_NODE_INVOKE_RESULT_BYTES,
+    build_node_capabilities_from_config, detect_device_token_rejected, detect_pairing_required,
+    ConnectAuth, ConnectChallengePayload, ConnectClientInfo, ConnectParams, EventFrame,
+    GatewayFrame, HelloOkPayload, NodeInvokeError, NodeInvokeRequest, NodeInvokeResultParams,
+    RequestFrame, ResponseFrame, GATEWAY_CLIENT_ID_NODE_HOST, GATEWAY_CLIENT_MODE_NODE,
+    GATEWAY_ROLE_NODE, MAX_AUDIO_INVOKE_RESULT_BYTES, MAX_NODE_INVOKE_RESULT_BYTES,
 };
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -63,7 +62,8 @@ pub fn session_key_matches(subscribed_key: &str, incoming_key: &str) -> bool {
 /// Extract assistant reply text from a Gateway `chat` event payload.
 ///
 /// Supports `payload.message.content` (either an array of `{"type":"text","text":"..."}` blocks
-/// or a plain string), plain `payload.message` string, `payload.text`, and `payload.delta`.
+/// or a plain string), plain `payload.message` string, `payload.deltaText`, `payload.text`, and
+/// `payload.delta`.
 pub fn extract_chat_text(payload: &serde_json::Value) -> Option<String> {
     if let Some(msg) = payload.get("message") {
         if let Some(content) = msg.get("content") {
@@ -102,6 +102,12 @@ pub fn extract_chat_text(payload: &serde_json::Value) -> Option<String> {
         }
     }
 
+    if let Some(s) = payload.get("deltaText").and_then(|v| v.as_str()) {
+        if !s.is_empty() {
+            return Some(s.to_string());
+        }
+    }
+
     if let Some(s) = payload.get("text").and_then(|v| v.as_str()) {
         let t = s.trim();
         if !t.is_empty() {
@@ -133,11 +139,11 @@ pub enum ChatEventOutcome {
     },
 }
 
-/// Bounded in-memory tracker for streaming `chat` delta text and `runId` deduplication.
+/// Bounded in-memory tracker for streaming `chat` delta text and `(runId, seq)` deduplication.
 #[derive(Debug, Default)]
 pub struct ChatStreamTracker {
     deltas: HashMap<String, String>,
-    seen_final_runs: VecDeque<String>,
+    seen_terminal_keys: VecDeque<(String, u64)>,
 }
 
 impl ChatStreamTracker {
@@ -145,11 +151,17 @@ impl ChatStreamTracker {
         Self::default()
     }
 
+    /// Clear all active in-memory delta buffers (e.g. on socket disconnect).
+    pub fn clear_active(&mut self) {
+        self.deltas.clear();
+    }
+
     /// Process a single `chat` event payload for `subscribed_key`.
     pub fn process_chat_event(
         &mut self,
         subscribed_key: &str,
         payload: &serde_json::Value,
+        seq: Option<u64>,
     ) -> Option<ChatEventOutcome> {
         if let Some(sk) = payload.get("sessionKey").and_then(|v| v.as_str()) {
             if !session_key_matches(subscribed_key, sk) {
@@ -167,36 +179,50 @@ impl ChatStreamTracker {
 
         match state {
             "delta" => {
+                // Empirical OpenClaw 2026.12.18 fix: an empty `delta` (even with `replace: true`
+                // during `finishing`) must NEVER wipe an already-accumulated non-empty buffer.
                 if let (Some(rid), Some(text)) = (run_id, extract_chat_text(payload)) {
-                    if !self.deltas.contains_key(&rid) && self.deltas.len() >= MAX_CHAT_DELTA_RUNS {
-                        if let Some(oldest_key) = self.deltas.keys().next().cloned() {
-                            self.deltas.remove(&oldest_key);
+                    if !text.is_empty() {
+                        if !self.deltas.contains_key(&rid)
+                            && self.deltas.len() >= MAX_CHAT_DELTA_RUNS
+                        {
+                            if let Some(oldest_key) = self.deltas.keys().next().cloned() {
+                                self.deltas.remove(&oldest_key);
+                            }
                         }
-                    }
-                    let is_snapshot = payload.get("message").is_some();
-                    let entry = self.deltas.entry(rid).or_default();
-                    if is_snapshot {
-                        entry.clear();
-                        entry.push_str(&text);
-                    } else {
-                        entry.push_str(&text);
-                    }
-                    if entry.chars().count() > MAX_CHAT_DELTA_CHARS {
-                        *entry = entry.chars().take(MAX_CHAT_DELTA_CHARS).collect();
+                        let is_replace = payload.get("replace").and_then(|v| v.as_bool())
+                            == Some(true)
+                            || payload.get("message").is_some();
+                        let entry = self.deltas.entry(rid).or_default();
+                        if is_replace {
+                            entry.clear();
+                            entry.push_str(&text);
+                        } else {
+                            entry.push_str(&text);
+                        }
+                        if entry.chars().count() > MAX_CHAT_DELTA_CHARS {
+                            *entry = entry.chars().take(MAX_CHAT_DELTA_CHARS).collect();
+                        }
                     }
                 }
                 None
             }
             "final" => {
-                if let Some(ref rid) = run_id {
-                    if self.seen_final_runs.iter().any(|seen| seen == rid) {
+                // Deduplicate duplicate terminal frames strictly by `(runId, seq)` so
+                // subsequent turns that reuse a `runId` (e.g. sessionId) still deliver cleanly.
+                if let (Some(ref rid), Some(s)) = (&run_id, seq) {
+                    if self
+                        .seen_terminal_keys
+                        .iter()
+                        .any(|(seen_id, seen_seq)| seen_id == rid && *seen_seq == s)
+                    {
                         self.deltas.remove(rid);
                         return None;
                     }
-                    if self.seen_final_runs.len() >= MAX_SEEN_RUN_IDS {
-                        self.seen_final_runs.pop_front();
+                    if self.seen_terminal_keys.len() >= MAX_SEEN_RUN_IDS {
+                        self.seen_terminal_keys.pop_front();
                     }
-                    self.seen_final_runs.push_back(rid.clone());
+                    self.seen_terminal_keys.push_back((rid.clone(), s));
                 }
                 let buffered = run_id.as_ref().and_then(|rid| self.deltas.remove(rid));
                 let text = extract_chat_text(payload)
@@ -248,7 +274,7 @@ impl ChatStreamTracker {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| format!("Aborted: {s}"))
-                    .unwrap_or_else(|| "Agent response aborted.".to_string());
+                    .unwrap_or_else(|| "Reply aborted".to_string());
                 Some(ChatEventOutcome::Aborted { message: msg })
             }
             _ => None,
@@ -280,12 +306,12 @@ pub fn parse_agent_request_ack(res: &ResponseFrame) -> Result<(), String> {
 
 static FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_frame_id(prefix: &str) -> String {
+pub(crate) fn next_frame_id(prefix: &str) -> String {
     let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{seq}")
 }
 
-/// Control commands sent from IPC handlers to the background Gateway WS manager.
+/// Control commands sent from IPC handlers to the background Gateway WS manager (`role: "node"`).
 pub enum GatewayCommand {
     StartPairing {
         gateway_url: String,
@@ -296,11 +322,6 @@ pub enum GatewayCommand {
     Reconnect,
     Disconnect {
         forget: bool,
-    },
-    SendPrompt {
-        session_key: String,
-        message: String,
-        ack_tx: tokio::sync::oneshot::Sender<Result<u64, String>>,
     },
 }
 
@@ -326,15 +347,6 @@ impl fmt::Debug for GatewayCommand {
             Self::Disconnect { forget } => f
                 .debug_struct("Disconnect")
                 .field("forget", forget)
-                .finish(),
-            Self::SendPrompt {
-                session_key,
-                message,
-                ..
-            } => f
-                .debug_struct("SendPrompt")
-                .field("session_key", session_key)
-                .field("message_len", &message.len())
                 .finish(),
         }
     }
@@ -436,7 +448,9 @@ impl ServerCertVerifier for FingerprintCertVerifier {
     }
 }
 
-fn build_tls_connector(tls_fingerprint: Option<&str>) -> Result<Connector, ClawZeroError> {
+pub(crate) fn build_tls_connector(
+    tls_fingerprint: Option<&str>,
+) -> Result<Connector, ClawZeroError> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = if let Some(fp) = tls_fingerprint {
@@ -547,9 +561,6 @@ pub async fn run_gateway_loop(
                             let mut guard = state.lock().await;
                             guard.set_connection(ConnectionState::Disconnected, Some("disconnected".to_string()));
                         }
-                        Some(GatewayCommand::SendPrompt { ack_tx, .. }) => {
-                            let _ = ack_tx.send(Err("Gateway is not connected".to_string()));
-                        }
                         None => break,
                     }
                 }
@@ -638,9 +649,6 @@ pub async fn run_gateway_loop(
                         target = None;
                         let mut guard = state.lock().await;
                         guard.set_connection(ConnectionState::Disconnected, Some("disconnected".to_string()));
-                    }
-                    Some(GatewayCommand::SendPrompt { ack_tx, .. }) => {
-                        let _ = ack_tx.send(Err("Gateway is reconnecting; try again shortly".to_string()));
                     }
                     None => break,
                 }
@@ -863,7 +871,7 @@ async fn run_single_session(
 
     // 4. Handshake succeeded (`hello-ok`): persist deviceToken if present, clear bootstrapToken.
     target.bootstrap_token = None;
-    let session_key = {
+    {
         let mut guard = state.lock().await;
         if let Some(auth) = hello.auth {
             if let Some(device_token) = auth.device_token {
@@ -882,22 +890,7 @@ async fn run_single_session(
             ConnectionState::Connected,
             Some(format!("connected (protocol v{})", hello.protocol)),
         );
-        guard.effective_chat_session_key()
-    };
-
-    // 4b. Subscribe this node connection to session chat broadcasts (`chat.subscribe`).
-    let subscribe_frame = build_chat_subscribe_frame(next_frame_id("chat-sub"), &session_key);
-    if let Ok(encoded) = serde_json::to_string(&subscribe_frame) {
-        if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
-            return SessionExit::RetryableError(format!("chat.subscribe send failed: {err}"));
-        }
     }
-
-    let mut pending_prompt_acks: HashMap<
-        String,
-        (String, tokio::sync::oneshot::Sender<Result<u64, String>>),
-    > = HashMap::new();
-    let mut chat_tracker = ChatStreamTracker::new();
 
     let tick_ms = hello
         .policy
@@ -945,31 +938,6 @@ async fn run_single_session(
                         guard.set_connection(ConnectionState::Disconnected, Some("disconnected".to_string()));
                         return SessionExit::DisconnectedByCommand;
                     }
-                    Some(GatewayCommand::SendPrompt {
-                        session_key: req_session_key,
-                        message,
-                        ack_tx,
-                    }) => {
-                        let req_id = next_frame_id("agent-req");
-                        let req_frame =
-                            build_agent_request_frame(&req_id, &req_session_key, &message);
-                        match serde_json::to_string(&req_frame) {
-                            Ok(encoded) => {
-                                if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
-                                    let _ = ack_tx
-                                        .send(Err(format!("failed to send agent.request: {err}")));
-                                    return SessionExit::RetryableError(format!(
-                                        "send agent.request failed: {err}"
-                                    ));
-                                }
-                                pending_prompt_acks.insert(req_id, (message, ack_tx));
-                            }
-                            Err(err) => {
-                                let _ = ack_tx
-                                    .send(Err(format!("failed to encode agent.request: {err}")));
-                            }
-                        }
-                    }
                     None => {
                         let _ = ws_tx.send(Message::Close(None)).await;
                         return SessionExit::Shutdown;
@@ -989,29 +957,8 @@ async fn run_single_session(
                 match frame {
                     Some(Ok(Message::Text(text))) => {
                         last_activity = Instant::now();
-                        match serde_json::from_str::<GatewayFrame>(&text) {
-                            Ok(GatewayFrame::Res(res)) => {
-                                if let Some((prompt_body, ack_tx)) =
-                                    pending_prompt_acks.remove(&res.id)
-                                {
-                                    match parse_agent_request_ack(&res) {
-                                        Ok(()) => {
-                                            let entry_id = {
-                                                let mut guard = state.lock().await;
-                                                let entry =
-                                                    guard.push_outgoing_message(prompt_body);
-                                                guard.set_awaiting_reply(true);
-                                                entry.id
-                                            };
-                                            let _ = ack_tx.send(Ok(entry_id));
-                                        }
-                                        Err(reason) => {
-                                            let _ = ack_tx.send(Err(reason));
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(GatewayFrame::Event(ev)) if ev.event == "node.invoke.request" => {
+                        if let Ok(GatewayFrame::Event(ev)) = serde_json::from_str::<GatewayFrame>(&text) {
+                            if ev.event == "node.invoke.request" {
                                 if let Some(payload) = ev.payload {
                                     match serde_json::from_value::<NodeInvokeRequest>(payload) {
                                         Ok(invoke_req) => {
@@ -1035,35 +982,6 @@ async fn run_single_session(
                                     }
                                 }
                             }
-                            Ok(GatewayFrame::Event(ev)) if ev.event == "chat" => {
-                                if let Some(payload) = ev.payload {
-                                    if let Some(outcome) =
-                                        chat_tracker.process_chat_event(&session_key, &payload)
-                                    {
-                                        let mut guard = state.lock().await;
-                                        match outcome {
-                                            ChatEventOutcome::Final { text, .. } => {
-                                                guard.push_chat_reply(
-                                                    "OpenClaw",
-                                                    text,
-                                                    NotificationPriority::Active,
-                                                );
-                                                guard.set_awaiting_reply(false);
-                                            }
-                                            ChatEventOutcome::Error { message }
-                                            | ChatEventOutcome::Aborted { message } => {
-                                                guard.push_chat_reply(
-                                                    "OpenClaw",
-                                                    message,
-                                                    NotificationPriority::Active,
-                                                );
-                                                guard.set_awaiting_reply(false);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
@@ -1091,7 +1009,7 @@ async fn run_single_session(
     }
 }
 
-async fn wait_for_challenge<S>(
+pub(crate) async fn wait_for_challenge<S>(
     ws_rx: &mut S,
     handshake_timeout: Duration,
 ) -> Result<ConnectChallengePayload, String>
@@ -1133,13 +1051,13 @@ where
     .map_err(|_| "timed out awaiting connect.challenge".to_string())?
 }
 
-enum ConnectResponseError {
+pub(crate) enum ConnectResponseError {
     PendingApproval(Option<String>),
     DeviceTokenRejected(String),
     Other(String),
 }
 
-async fn wait_for_connect_response<S>(
+pub(crate) async fn wait_for_connect_response<S>(
     ws_rx: &mut S,
     connect_id: &str,
     handshake_timeout: Duration,
@@ -1566,7 +1484,7 @@ mod tests {
             "state": "final",
             "message": { "content": "wrong session" }
         });
-        assert_eq!(tracker.process_chat_event(sub, &other), None);
+        assert_eq!(tracker.process_chat_event(sub, &other, Some(1)), None);
 
         // Delta followed by final with content block array
         let delta = json!({
@@ -1575,7 +1493,7 @@ mod tests {
             "state": "delta",
             "delta": "Partial "
         });
-        assert_eq!(tracker.process_chat_event(sub, &delta), None);
+        assert_eq!(tracker.process_chat_event(sub, &delta, Some(2)), None);
 
         let final_blocks = json!({
             "sessionKey": "agent:main:node-dev1",
@@ -1590,17 +1508,35 @@ mod tests {
             }
         });
         assert_eq!(
-            tracker.process_chat_event(sub, &final_blocks),
+            tracker.process_chat_event(sub, &final_blocks, Some(5)),
             Some(ChatEventOutcome::Final {
                 run_id: Some("run-1".to_string()),
                 text: "Hello from OpenClaw!".to_string(),
             })
         );
 
-        // Duplicate final for same runId is deduplicated
-        assert_eq!(tracker.process_chat_event(sub, &final_blocks), None);
+        // Duplicate final for same (runId, seq) is deduplicated
+        assert_eq!(
+            tracker.process_chat_event(sub, &final_blocks, Some(5)),
+            None
+        );
 
-        // Final with plain string content
+        // Second turn reusing the SAME runId with a new seq delivers cleanly!
+        let turn2_same_run = json!({
+            "sessionKey": "agent:main:node-dev1",
+            "runId": "run-1",
+            "state": "final",
+            "message": { "content": "Second turn on reused runId" }
+        });
+        assert_eq!(
+            tracker.process_chat_event(sub, &turn2_same_run, Some(12)),
+            Some(ChatEventOutcome::Final {
+                run_id: Some("run-1".to_string()),
+                text: "Second turn on reused runId".to_string(),
+            })
+        );
+
+        // Final with plain string content (distinct runId)
         let final_str = json!({
             "sessionKey": "node-dev1",
             "runId": "run-2",
@@ -1608,36 +1544,10 @@ mod tests {
             "message": { "content": "Plain string reply" }
         });
         assert_eq!(
-            tracker.process_chat_event(sub, &final_str),
+            tracker.process_chat_event(sub, &final_str, Some(20)),
             Some(ChatEventOutcome::Final {
                 run_id: Some("run-2".to_string()),
                 text: "Plain string reply".to_string(),
-            })
-        );
-
-        // Delta fallback when final omits content
-        assert_eq!(
-            tracker.process_chat_event(
-                sub,
-                &json!({ "sessionKey": "node-dev1", "runId": "run-3", "state": "delta", "delta": "Chunk 1 " })
-            ),
-            None
-        );
-        assert_eq!(
-            tracker.process_chat_event(
-                sub,
-                &json!({ "sessionKey": "node-dev1", "runId": "run-3", "state": "delta", "delta": "Chunk 2" })
-            ),
-            None
-        );
-        assert_eq!(
-            tracker.process_chat_event(
-                sub,
-                &json!({ "sessionKey": "node-dev1", "runId": "run-3", "state": "final" })
-            ),
-            Some(ChatEventOutcome::Final {
-                run_id: Some("run-3".to_string()),
-                text: "Chunk 1 Chunk 2".to_string(),
             })
         );
 
@@ -1645,7 +1555,8 @@ mod tests {
         assert_eq!(
             tracker.process_chat_event(
                 sub,
-                &json!({ "sessionKey": "node-dev1", "runId": "run-4", "state": "error", "errorMessage": "rate limited" })
+                &json!({ "sessionKey": "node-dev1", "runId": "run-4", "state": "error", "errorMessage": "rate limited" }),
+                Some(25)
             ),
             Some(ChatEventOutcome::Error {
                 message: "Error: rate limited".to_string(),
@@ -1654,10 +1565,111 @@ mod tests {
         assert_eq!(
             tracker.process_chat_event(
                 sub,
-                &json!({ "sessionKey": "node-dev1", "runId": "run-5", "state": "aborted", "reason": "user cancelled" })
+                &json!({ "sessionKey": "node-dev1", "runId": "run-5", "state": "aborted", "reason": "user cancelled" }),
+                Some(26)
             ),
             Some(ChatEventOutcome::Aborted {
                 message: "Aborted: user cancelled".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn openclaw_2026_12_18_empty_replace_delta_preserves_pong_for_both_final_variants() {
+        let sub = "node-dev1";
+
+        // Variant A: delta("pong", seq=34) -> delta("", replace=true, seq=37) -> final("pong", seq=39)
+        let mut tracker_a = ChatStreamTracker::new();
+        assert_eq!(
+            tracker_a.process_chat_event(
+                sub,
+                &json!({
+                    "sessionKey": "agent:main:node-dev1",
+                    "runId": "turn-a",
+                    "state": "delta",
+                    "deltaText": "pong",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "pong" }] }
+                }),
+                Some(34)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker_a.process_chat_event(
+                sub,
+                &json!({
+                    "sessionKey": "agent:main:node-dev1",
+                    "runId": "turn-a",
+                    "state": "delta",
+                    "deltaText": "",
+                    "replace": true,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "" }] }
+                }),
+                Some(37)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker_a.process_chat_event(
+                sub,
+                &json!({
+                    "sessionKey": "agent:main:node-dev1",
+                    "runId": "turn-a",
+                    "state": "final",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "pong" }] }
+                }),
+                Some(39)
+            ),
+            Some(ChatEventOutcome::Final {
+                run_id: Some("turn-a".to_string()),
+                text: "pong".to_string(),
+            })
+        );
+
+        // Variant B: delta("pong", seq=34) -> delta("", replace=true, seq=37) -> final(empty, seq=39)
+        let mut tracker_b = ChatStreamTracker::new();
+        assert_eq!(
+            tracker_b.process_chat_event(
+                sub,
+                &json!({
+                    "sessionKey": "agent:main:node-dev1",
+                    "runId": "turn-b",
+                    "state": "delta",
+                    "deltaText": "pong"
+                }),
+                Some(34)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker_b.process_chat_event(
+                sub,
+                &json!({
+                    "sessionKey": "agent:main:node-dev1",
+                    "runId": "turn-b",
+                    "state": "delta",
+                    "deltaText": "",
+                    "replace": true,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "" }] }
+                }),
+                Some(37)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker_b.process_chat_event(
+                sub,
+                &json!({
+                    "sessionKey": "agent:main:node-dev1",
+                    "runId": "turn-b",
+                    "state": "final",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "" }] }
+                }),
+                Some(39)
+            ),
+            Some(ChatEventOutcome::Final {
+                run_id: Some("turn-b".to_string()),
+                text: "pong".to_string(),
             })
         );
     }

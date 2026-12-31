@@ -187,6 +187,17 @@ pub struct GatewayProfileSummary {
     pub active: bool,
 }
 
+/// Current Gateway connection state of the companion `role: "operator"` socket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorState {
+    #[default]
+    Disconnected,
+    Connecting,
+    AwaitingApproval,
+    Connected,
+}
+
 /// Snapshot of daemon and device state displayed by `clawzero-ui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -242,6 +253,10 @@ pub struct NodeStatus {
     pub unread_notifications: usize,
     #[serde(default)]
     pub awaiting_reply: bool,
+    #[serde(default)]
+    pub operator_state: OperatorState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_error: Option<String>,
 }
 
 impl Default for NodeStatus {
@@ -276,6 +291,8 @@ impl Default for NodeStatus {
             last_command_at: None,
             unread_notifications: 0,
             awaiting_reply: false,
+            operator_state: OperatorState::Disconnected,
+            operator_error: None,
         }
     }
 }

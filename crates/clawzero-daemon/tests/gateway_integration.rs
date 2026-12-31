@@ -19,6 +19,7 @@ use clawzero_common::protocol::{
 use clawzero_common::transport::{encode_pairing_setup_code, PairingSetupPayload};
 use clawzero_daemon::camera::CameraSnapPayload;
 use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
+use clawzero_daemon::operator::run_operator_loop;
 use clawzero_daemon::telemetry::{DeviceInfoPayload, DeviceStatusPayload};
 use clawzero_daemon::{DaemonState, IpcServer};
 use futures_util::{SinkExt, StreamExt};
@@ -923,32 +924,38 @@ async fn two_way_chat_subscribe_send_prompt_and_receive_reply() {
     let gw_url = format!("ws://{gw_addr}");
 
     let mut creds = CredentialStore::load_or_create(&credentials_path).expect("create creds");
-    let expected_session_key = format!("node-{}", creds.device_id);
+    let canonical_session_key = format!("agent:main:node-{}", creds.device_id);
     creds.gateway_url = Some(gw_url.clone());
     creds.grant = Some(DeviceGrant {
-        device_token: "chat-test-token".to_string(),
+        device_token: "node-device-token-keep".to_string(),
         role: "node".to_string(),
         scopes: vec![],
         issued_at_ms: Some(1_737_264_000_000),
     });
     creds.save_atomic(&credentials_path).expect("save creds");
 
-    let observed_subscribe = Arc::new(AtomicBool::new(false));
-    let observed_agent_req = Arc::new(AtomicBool::new(false));
+    let operator_approved = Arc::new(AtomicBool::new(false));
+    let observed_op_subscribe = Arc::new(AtomicBool::new(false));
+    let observed_node_chat_sub = Arc::new(AtomicBool::new(false));
+    let chat_send_count = Arc::new(AtomicUsize::new(0));
     let (gw_shutdown_tx, mut gw_shutdown_rx) = watch::channel(false);
 
-    let gw_sub = Arc::clone(&observed_subscribe);
-    let gw_req = Arc::clone(&observed_agent_req);
-    let expected_sk_clone = expected_session_key.clone();
+    let gw_approved = Arc::clone(&operator_approved);
+    let gw_sub = Arc::clone(&observed_op_subscribe);
+    let gw_node_sub = Arc::clone(&observed_node_chat_sub);
+    let gw_sends = Arc::clone(&chat_send_count);
+    let canonical_sk_clone = canonical_session_key.clone();
     let gw_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = gw_shutdown_rx.changed() => break,
                 accepted = gw_listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
+                    let approved_ref = Arc::clone(&gw_approved);
                     let sub_ref = Arc::clone(&gw_sub);
-                    let req_ref = Arc::clone(&gw_req);
-                    let sk = expected_sk_clone.clone();
+                    let node_sub_ref = Arc::clone(&gw_node_sub);
+                    let sends_ref = Arc::clone(&gw_sends);
+                    let sk = canonical_sk_clone.clone();
                     tokio::spawn(async move {
                         let Ok(ws) = accept_async(stream).await else { return };
                         let (mut tx, mut rx) = ws.split();
@@ -961,89 +968,144 @@ async fn two_way_chat_subscribe_send_prompt_and_receive_reply() {
                         let _ = tx.send(Message::Text(serde_json::to_string(&challenge).unwrap().into())).await;
 
                         let Some(Ok(Message::Text(raw_connect))) = rx.next().await else { return };
-                        let Ok(GatewayFrame::Req(RequestFrame { id, .. })) =
+                        let Ok(GatewayFrame::Req(RequestFrame { id, params, .. })) =
                             serde_json::from_str::<GatewayFrame>(&raw_connect)
                         else {
                             return;
                         };
-                        let hello = GatewayFrame::Res(ResponseFrame {
-                            id,
-                            ok: true,
-                            payload: Some(json!({
-                                "type": "hello-ok",
-                                "protocol": 4,
-                                "policy": { "tickIntervalMs": 30000 }
-                            })),
-                            error: None,
-                        });
-                        let _ = tx.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await;
+                        let connect_params: ConnectParams =
+                            serde_json::from_value(params.unwrap()).expect("ConnectParams");
+
+                        if connect_params.role == "operator" {
+                            assert_eq!(connect_params.client.id, "openclaw-linux");
+                            assert_eq!(connect_params.client.mode, "backend");
+                            assert_eq!(
+                                connect_params.scopes,
+                                vec!["operator.read", "operator.write", "operator.talk"]
+                            );
+                            if !approved_ref.load(Ordering::SeqCst) {
+                                let err_res = GatewayFrame::Res(ResponseFrame {
+                                    id,
+                                    ok: false,
+                                    payload: None,
+                                    error: Some(ErrorShape {
+                                        code: "UNAUTHORIZED".to_string(),
+                                        message: "pairing required (role-upgrade)".to_string(),
+                                        details: Some(json!({
+                                            "reason": "role-upgrade",
+                                            "requestId": "op-req-1"
+                                        })),
+                                        retryable: Some(true),
+                                        retry_after_ms: None,
+                                    }),
+                                });
+                                let _ = tx.send(Message::Text(serde_json::to_string(&err_res).unwrap().into())).await;
+                                return;
+                            }
+                            let hello = GatewayFrame::Res(ResponseFrame {
+                                id,
+                                ok: true,
+                                payload: Some(json!({
+                                    "type": "hello-ok",
+                                    "protocol": 4,
+                                    "auth": {
+                                        "deviceToken": "operator-device-token-xyz",
+                                        "role": "operator",
+                                        "scopes": ["operator.read", "operator.write", "operator.talk"]
+                                    },
+                                    "policy": { "tickIntervalMs": 30000 }
+                                })),
+                                error: None,
+                            });
+                            let _ = tx.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await;
+                        } else {
+                            let hello = GatewayFrame::Res(ResponseFrame {
+                                id,
+                                ok: true,
+                                payload: Some(json!({
+                                    "type": "hello-ok",
+                                    "protocol": 4,
+                                    "policy": { "tickIntervalMs": 30000 }
+                                })),
+                                error: None,
+                            });
+                            let _ = tx.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await;
+                        }
 
                         while let Some(Ok(Message::Text(msg))) = rx.next().await {
                             if let Ok(GatewayFrame::Req(RequestFrame { id, method, params })) =
                                 serde_json::from_str::<GatewayFrame>(&msg)
                             {
                                 if method == "node.event" {
+                                    node_sub_ref.store(true, Ordering::SeqCst);
+                                } else if method == "sessions.messages.subscribe" {
                                     let p = params.unwrap_or_default();
-                                    let ev_name = p.get("event").and_then(|v| v.as_str()).unwrap_or("");
-                                    let pj: serde_json::Value = p
-                                        .get("payloadJSON")
-                                        .and_then(|v| v.as_str())
-                                        .and_then(|s| serde_json::from_str(s).ok())
-                                        .unwrap_or_default();
+                                    let obj = p.as_object().expect("subscribe params object");
+                                    assert_eq!(obj.len(), 1);
+                                    assert_eq!(obj["key"], sk);
+                                    sub_ref.store(true, Ordering::SeqCst);
+                                    let ack = GatewayFrame::Res(ResponseFrame {
+                                        id,
+                                        ok: true,
+                                        payload: Some(json!({ "ok": true })),
+                                        error: None,
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await;
+                                } else if method == "chat.send" {
+                                    let p = params.unwrap_or_default();
+                                    let obj = p.as_object().expect("chat.send params object");
+                                    assert_eq!(obj.len(), 3);
+                                    assert_eq!(obj["sessionKey"], sk);
+                                    assert!(!obj["idempotencyKey"].as_str().unwrap().is_empty());
+                                    let turn = sends_ref.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let ack = GatewayFrame::Res(ResponseFrame {
+                                        id,
+                                        ok: true,
+                                        payload: Some(json!({ "runId": "reused-session-run-id", "status": "started" })),
+                                        error: None,
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await;
 
-                                    if ev_name == "chat.subscribe" && pj.get("sessionKey").and_then(|v| v.as_str()) == Some(sk.as_str()) {
-                                        sub_ref.store(true, Ordering::SeqCst);
-                                        let ack = GatewayFrame::Res(ResponseFrame {
-                                            id,
-                                            ok: true,
-                                            payload: Some(json!({ "ok": true, "event": "chat.subscribe", "handled": true })),
-                                            error: None,
-                                        });
-                                        let _ = tx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await;
-                                    } else if ev_name == "agent.request" {
-                                        req_ref.store(true, Ordering::SeqCst);
-                                        let ack = GatewayFrame::Res(ResponseFrame {
-                                            id,
-                                            ok: true,
-                                            payload: Some(json!({
-                                                "ok": true,
-                                                "event": "agent.request",
-                                                "handled": true,
-                                                "reason": "accepted"
-                                            })),
-                                            error: None,
-                                        });
-                                        let _ = tx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await;
+                                    // Exact OpenClaw 2026.12.18 sequence: delta("pong") -> empty replace=true delta -> final(empty)
+                                    let reply_text = if turn == 1 { "pong" } else { "pong-2" };
+                                    let base_seq = (turn as u64) * 10;
+                                    let delta_1 = GatewayFrame::Event(EventFrame {
+                                        event: "chat".to_string(),
+                                        payload: Some(json!({
+                                            "sessionKey": sk,
+                                            "runId": "reused-session-run-id",
+                                            "state": "delta",
+                                            "deltaText": reply_text
+                                        })),
+                                        seq: Some(base_seq + 1),
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&delta_1).unwrap().into())).await;
 
-                                        // Stream a delta + canonicalized final chat reply
-                                        let canonical_sk = format!("agent:main:{sk}");
-                                        let delta_ev = GatewayFrame::Event(EventFrame {
-                                            event: "chat".to_string(),
-                                            payload: Some(json!({
-                                                "sessionKey": canonical_sk,
-                                                "runId": "run-e2e-1",
-                                                "state": "delta",
-                                                "delta": "Working..."
-                                            })),
-                                            seq: Some(2),
-                                        });
-                                        let _ = tx.send(Message::Text(serde_json::to_string(&delta_ev).unwrap().into())).await;
+                                    let delta_empty_replace = GatewayFrame::Event(EventFrame {
+                                        event: "chat".to_string(),
+                                        payload: Some(json!({
+                                            "sessionKey": sk,
+                                            "runId": "reused-session-run-id",
+                                            "state": "delta",
+                                            "deltaText": "",
+                                            "replace": true,
+                                            "message": { "role": "assistant", "content": [{ "type": "text", "text": "" }] }
+                                        })),
+                                        seq: Some(base_seq + 2),
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&delta_empty_replace).unwrap().into())).await;
 
-                                        let final_ev = GatewayFrame::Event(EventFrame {
-                                            event: "chat".to_string(),
-                                            payload: Some(json!({
-                                                "sessionKey": canonical_sk,
-                                                "runId": "run-e2e-1",
-                                                "state": "final",
-                                                "message": {
-                                                    "role": "assistant",
-                                                    "content": [{ "type": "text", "text": "Battery is 85% and ENV III is nominal." }]
-                                                }
-                                            })),
-                                            seq: Some(3),
-                                        });
-                                        let _ = tx.send(Message::Text(serde_json::to_string(&final_ev).unwrap().into())).await;
-                                    }
+                                    let final_ev = GatewayFrame::Event(EventFrame {
+                                        event: "chat".to_string(),
+                                        payload: Some(json!({
+                                            "sessionKey": sk,
+                                            "runId": "reused-session-run-id",
+                                            "state": "final",
+                                            "message": { "role": "assistant", "content": [{ "type": "text", "text": "" }] }
+                                        })),
+                                        seq: Some(base_seq + 3),
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&final_ev).unwrap().into())).await;
                                 }
                             }
                         }
@@ -1054,10 +1116,12 @@ async fn two_way_chat_subscribe_send_prompt_and_receive_reply() {
     });
 
     let (gw_cmd_tx, gw_cmd_rx) = mpsc::channel(16);
+    let (op_cmd_tx, op_cmd_rx) = mpsc::channel(16);
     let state = Arc::new(Mutex::new(
         DaemonState::load(config_path.clone(), credentials_path.clone())
             .expect("load daemon state")
-            .with_gateway_tx(gw_cmd_tx),
+            .with_gateway_tx(gw_cmd_tx)
+            .with_operator_tx(op_cmd_tx),
     ));
     let ipc_server = IpcServer::bind(&ipc_endpoint_cfg, Arc::clone(&state))
         .await
@@ -1065,6 +1129,12 @@ async fn two_way_chat_subscribe_send_prompt_and_receive_reply() {
     let bound_ipc = ipc_server.bound_endpoint();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+    let fast_cfg = GatewayLoopConfig {
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(40),
+        pending_approval_backoff: Duration::from_millis(30),
+        handshake_timeout: Duration::from_secs(2),
+    };
     let ipc_task = tokio::spawn({
         let rx = shutdown_rx.clone();
         async move { ipc_server.serve(rx).await }
@@ -1072,82 +1142,109 @@ async fn two_way_chat_subscribe_send_prompt_and_receive_reply() {
     let gw_loop_task = tokio::spawn({
         let st = Arc::clone(&state);
         let rx = shutdown_rx.clone();
-        async move {
-            run_gateway_loop(
-                st,
-                gw_cmd_rx,
-                rx,
-                GatewayLoopConfig {
-                    initial_backoff: Duration::from_millis(20),
-                    max_backoff: Duration::from_millis(40),
-                    pending_approval_backoff: Duration::from_millis(20),
-                    handshake_timeout: Duration::from_secs(2),
-                },
-            )
-            .await;
-        }
+        let cfg = fast_cfg.clone();
+        async move { run_gateway_loop(st, gw_cmd_rx, rx, cfg).await }
+    });
+    let op_loop_task = tokio::spawn({
+        let st = Arc::clone(&state);
+        let rx = shutdown_rx.clone();
+        async move { run_operator_loop(st, op_cmd_rx, rx, fast_cfg).await }
     });
 
-    // Wait for auto chat.subscribe after connect
-    for _ in 0..60 {
-        if observed_subscribe.load(Ordering::SeqCst) {
-            break;
-        }
-        sleep(Duration::from_millis(25)).await;
-    }
-    assert!(
-        observed_subscribe.load(Ordering::SeqCst),
-        "daemon must automatically send chat.subscribe on connect"
-    );
-
-    // Send prompt over IPC
     let ipc_client = IpcClient::new(bound_ipc);
-    let (prompt_id, returned_sk) = ipc_client
-        .send_prompt("How is the Cardputer Zero doing?".to_string())
-        .await
-        .expect("send_prompt succeeds");
-    assert_eq!(prompt_id, 1);
-    assert_eq!(returned_sk, expected_session_key);
-    assert!(observed_agent_req.load(Ordering::SeqCst));
 
-    // Wait for incoming assistant reply to be stored and awaiting_reply to clear
-    let mut entries = Vec::new();
+    // 1. Before approval: operator_state == AwaitingApproval, send_prompt fails immediately without hanging
     for _ in 0..60 {
-        entries = ipc_client
-            .list_notifications()
-            .await
-            .expect("list notifications");
-        if entries.len() >= 2 {
+        let st = ipc_client.status().await.expect("status");
+        if st.operator_state == clawzero_common::ipc::OperatorState::AwaitingApproval {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    let pre_st = ipc_client.status().await.expect("status before approval");
+    assert_eq!(
+        pre_st.operator_state,
+        clawzero_common::ipc::OperatorState::AwaitingApproval
+    );
+    assert!(ipc_client.send_prompt("ping".to_string()).await.is_err());
+    assert!(!ipc_client.status().await.expect("status").awaiting_reply);
+
+    // 2. Approve operator role upgrade -> connects, persists operator_device_token, subscribes
+    operator_approved.store(true, Ordering::SeqCst);
+    for _ in 0..80 {
+        if observed_op_subscribe.load(Ordering::SeqCst) {
             break;
         }
         sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(entries.len(), 2);
-    // Newest first: index 0 is Incoming OpenClaw reply, index 1 is Outgoing You prompt
-    assert_eq!(entries[0].title, "OpenClaw");
-    assert_eq!(entries[0].body, "Battery is 85% and ENV III is nominal.");
-    assert_eq!(
-        entries[0].direction,
-        clawzero_common::ipc::MessageDirection::Incoming
+    assert!(observed_op_subscribe.load(Ordering::SeqCst));
+    assert!(
+        !observed_node_chat_sub.load(Ordering::SeqCst),
+        "node socket must NOT send chat.subscribe"
     );
-    assert!(!entries[0].read);
 
-    assert_eq!(entries[1].title, "You");
-    assert_eq!(entries[1].body, "How is the Cardputer Zero doing?");
-    assert_eq!(
-        entries[1].direction,
-        clawzero_common::ipc::MessageDirection::Outgoing
-    );
-    assert!(entries[1].read);
+    // Verify operator_device_token persisted WITHOUT clobbering node device_token
+    {
+        let guard = state.lock().await;
+        assert_eq!(
+            guard
+                .credentials()
+                .grant
+                .as_ref()
+                .map(|g| g.device_token.as_str()),
+            Some("node-device-token-keep")
+        );
+        assert_eq!(
+            guard.stored_operator_device_token().as_deref(),
+            Some("operator-device-token-xyz")
+        );
+    }
 
-    let st = ipc_client.status().await.expect("status");
-    assert!(!st.awaiting_reply);
-    assert_eq!(st.unread_notifications, 1);
+    // 3. Turn 1: send "ping" -> receives "pong" despite empty replace=true delta & empty final
+    let (id1, sk1) = ipc_client
+        .send_prompt("ping".to_string())
+        .await
+        .expect("turn 1 send_prompt");
+    assert_eq!(id1, 1);
+    assert_eq!(sk1, canonical_session_key);
+
+    for _ in 0..60 {
+        if ipc_client.list_notifications().await.expect("list").len() >= 2 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let after_t1 = ipc_client.list_notifications().await.expect("list t1");
+    assert_eq!(after_t1[0].title, "OpenClaw");
+    assert_eq!(after_t1[0].body, "pong");
+    assert_eq!(after_t1[1].title, "You");
+    assert_eq!(after_t1[1].body, "ping");
+    assert!(!ipc_client.status().await.expect("status").awaiting_reply);
+
+    // 4. Turn 2: reusing same runId on Gateway still delivers "pong-2" cleanly!
+    let (id2, _) = ipc_client
+        .send_prompt("ping again".to_string())
+        .await
+        .expect("turn 2 send_prompt");
+    assert_eq!(id2, 3);
+    for _ in 0..60 {
+        if ipc_client.list_notifications().await.expect("list").len() >= 4 {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let after_t2 = ipc_client.list_notifications().await.expect("list t2");
+    assert_eq!(after_t2[0].title, "OpenClaw");
+    assert_eq!(after_t2[0].body, "pong-2");
+    assert_eq!(after_t2[1].title, "You");
+    assert_eq!(after_t2[1].body, "ping again");
+    assert_eq!(chat_send_count.load(Ordering::SeqCst), 2);
 
     let _ = shutdown_tx.send(true);
     let _ = gw_shutdown_tx.send(true);
     let _ = ipc_task.await;
     let _ = gw_loop_task.await;
+    let _ = op_loop_task.await;
     let _ = gw_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }

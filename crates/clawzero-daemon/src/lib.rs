@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod expansion;
 pub mod gateway;
 pub mod notifications;
+pub mod operator;
 pub mod sensors;
 pub mod telemetry;
 
@@ -19,7 +20,7 @@ use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
     Capability, ConnectionState, ExpansionCapInfo, GatewayProfileSummary, GroveSensorInfo,
     IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, NotificationDelivery, NotificationEntry,
-    NotificationPriority, MAX_IPC_LINE_BYTES,
+    NotificationPriority, OperatorState, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
@@ -35,6 +36,7 @@ use crate::notifications::{
     notifications_path_for_config, now_unix_secs, sanitize_chat_text, NotificationEvent,
     NotificationStore, SanitizedNotification, MAX_PROMPT_CHARS,
 };
+use crate::operator::OperatorCommand;
 use crate::sensors::{resolve_include_flags, SensorManager};
 
 /// Shared runtime state owned by `clawzero-daemon`.
@@ -58,7 +60,10 @@ pub struct DaemonState {
     sensors: SensorManager,
     grove_sensor: Option<GroveSensorInfo>,
     awaiting_reply_since: Option<Instant>,
+    operator_state: OperatorState,
+    operator_error: Option<String>,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
+    operator_tx: Option<mpsc::Sender<OperatorCommand>>,
 }
 
 impl DaemonState {
@@ -97,7 +102,10 @@ impl DaemonState {
             sensors: SensorManager::new(),
             grove_sensor: None,
             awaiting_reply_since: None,
+            operator_state: OperatorState::Disconnected,
+            operator_error: None,
             gateway_tx: None,
+            operator_tx: None,
         })
     }
 
@@ -136,9 +144,15 @@ impl DaemonState {
         self.grove_sensor = info;
     }
 
-    /// Attach a channel for sending live control commands to the Gateway WS loop.
+    /// Attach a channel for sending live control commands to the Gateway WS loop (`role: "node"`).
     pub fn with_gateway_tx(mut self, tx: mpsc::Sender<GatewayCommand>) -> Self {
         self.gateway_tx = Some(tx);
+        self
+    }
+
+    /// Attach a channel for sending live control commands to the companion operator WS loop.
+    pub fn with_operator_tx(mut self, tx: mpsc::Sender<OperatorCommand>) -> Self {
+        self.operator_tx = Some(tx);
         self
     }
 
@@ -181,13 +195,81 @@ impl DaemonState {
             last_command_at: self.last_command_at,
             unread_notifications: self.notifications.unread_count(),
             awaiting_reply: self.is_awaiting_reply(),
+            operator_state: self.operator_state,
+            operator_error: self.operator_error.clone(),
         }
     }
 
-    /// Resolve the active OpenClaw chat session key (`node-<device_id>` or config override).
+    /// Resolve the short node chat session key (`node-<device_id>` or config override).
     pub fn effective_chat_session_key(&self) -> String {
         self.config
             .effective_chat_session_key(&self.credentials.device_id)
+    }
+
+    /// Resolve the canonical OpenClaw operator session key (`agent:main:node-<device_id>`).
+    pub fn effective_operator_session_key(&self) -> String {
+        let short = self.effective_chat_session_key();
+        if short.contains(':') {
+            short
+        } else {
+            format!("agent:main:{short}")
+        }
+    }
+
+    /// Return the companion operator socket state.
+    pub fn operator_state(&self) -> OperatorState {
+        self.operator_state
+    }
+
+    /// Update the companion operator socket state and optional concise error/hint.
+    pub fn set_operator_state(&mut self, state: OperatorState, error: Option<String>) {
+        self.operator_state = state;
+        self.operator_error = error;
+    }
+
+    /// Return the stored `operator_device_token` (preferring active profile, falling back to credentials).
+    pub fn stored_operator_device_token(&self) -> Option<String> {
+        self.config
+            .active_gateway_profile()
+            .and_then(|p| p.operator_device_token.clone())
+            .or_else(|| self.credentials.operator_device_token.clone())
+    }
+
+    /// Atomically persist `operator_device_token` without modifying the `node` role's `device_token`.
+    pub fn persist_operator_device_token(&mut self, token: String) -> Result<(), ClawZeroError> {
+        self.credentials.operator_device_token = Some(token.clone());
+        self.credentials.save_atomic(&self.credentials_path)?;
+        let active_idx = self.config.active_profile;
+        if let Some(prof) = self.config.profiles.get_mut(active_idx) {
+            if self.credentials.gateway_url.as_deref() == Some(prof.gateway_url.as_str()) {
+                prof.operator_device_token = Some(token);
+                self.config.save_atomic(&self.config_path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Clear a rejected/stale `operator_device_token` without touching the `node` role's `device_token`.
+    pub fn clear_operator_device_token(&mut self) -> Result<(), ClawZeroError> {
+        self.credentials.operator_device_token = None;
+        self.credentials.save_atomic(&self.credentials_path)?;
+        let active_idx = self.config.active_profile;
+        if let Some(prof) = self.config.profiles.get_mut(active_idx) {
+            prof.operator_device_token = None;
+            let _ = self.config.save_atomic(&self.config_path);
+        }
+        Ok(())
+    }
+
+    /// Clone the companion operator command channel sender, if attached.
+    pub fn operator_tx(&self) -> Option<mpsc::Sender<OperatorCommand>> {
+        self.operator_tx.clone()
+    }
+
+    fn send_operator_cmd(&self, cmd: OperatorCommand) {
+        if let Some(ref tx) = self.operator_tx {
+            let _ = tx.try_send(cmd);
+        }
     }
 
     /// Return whether the daemon is currently awaiting an assistant reply (auto-clears after 90 s).
@@ -556,6 +638,9 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             if url_changed || bootstrap_token.is_some() {
                 // Clear any previous gateway's deviceToken when switching targets or re-bootstrapping.
                 guard.credentials.grant = None;
+                if url_changed {
+                    guard.credentials.operator_device_token = None;
+                }
             }
             guard.config.gateway_url = Some(resolved_url.clone());
             guard.credentials.gateway_url = Some(resolved_url.clone());
@@ -594,6 +679,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                     token: shared_token.clone(),
                     tls_fingerprint: effective_pin.clone(),
                     grant: None,
+                    operator_device_token: None,
                 });
                 guard.config.active_profile = new_idx;
             } else {
@@ -607,6 +693,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                     token: shared_token.clone(),
                     tls_fingerprint: effective_pin.clone(),
                     grant: None,
+                    operator_device_token: None,
                 };
             }
 
@@ -626,8 +713,13 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             guard.send_gateway_cmd(GatewayCommand::StartPairing {
                 gateway_url: resolved_url.clone(),
                 bootstrap_token,
-                shared_token,
+                shared_token: shared_token.clone(),
+                tls_fingerprint: effective_pin.clone(),
+            });
+            guard.send_operator_cmd(OperatorCommand::SyncTarget {
+                gateway_url: resolved_url.clone(),
                 tls_fingerprint: effective_pin,
+                shared_token,
             });
 
             IpcResponse::Ok {
@@ -649,6 +741,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 guard.credentials.gateway_url = None;
                 guard.credentials.tls_fingerprint = None;
                 guard.credentials.grant = None;
+                guard.credentials.operator_device_token = None;
                 if let Err(err) = guard.config.save_atomic(&guard.config_path) {
                     return IpcResponse::Error {
                         code: "config_save_failed".to_string(),
@@ -663,6 +756,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 }
             }
             guard.send_gateway_cmd(GatewayCommand::Disconnect { forget });
+            guard.send_operator_cmd(OperatorCommand::Disconnect);
             IpcResponse::Ok {
                 message: Some(if forget {
                     "disconnected and cleared saved credentials".to_string()
@@ -723,6 +817,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             guard.credentials.gateway_url = Some(profile.gateway_url.clone());
             guard.credentials.tls_fingerprint = profile.tls_fingerprint.clone();
             guard.credentials.grant = profile.grant.clone();
+            guard.credentials.operator_device_token = profile.operator_device_token.clone();
 
             if let Err(err) = guard.config.save_atomic(&guard.config_path) {
                 return IpcResponse::Error {
@@ -738,10 +833,15 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             }
 
             guard.send_gateway_cmd(GatewayCommand::StartPairing {
-                gateway_url: profile.gateway_url,
+                gateway_url: profile.gateway_url.clone(),
                 bootstrap_token: None,
-                shared_token: profile.token,
+                shared_token: profile.token.clone(),
+                tls_fingerprint: profile.tls_fingerprint.clone(),
+            });
+            guard.send_operator_cmd(OperatorCommand::SyncTarget {
+                gateway_url: profile.gateway_url,
                 tls_fingerprint: profile.tls_fingerprint,
+                shared_token: profile.token,
             });
             IpcResponse::Status(Box::new(guard.status_snapshot()))
         }
@@ -834,6 +934,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                     token: clean_tok,
                     tls_fingerprint: clean_pin,
                     grant: inherited_grant,
+                    operator_device_token: None,
                 });
             }
 
@@ -913,26 +1014,36 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 };
             }
 
-            let (gw_tx, session_key) = {
+            let (op_tx, session_key) = {
                 let guard = state.lock().await;
-                if guard.connection_state() != ConnectionState::Connected {
-                    return IpcResponse::Error {
-                        code: "not_connected".to_string(),
-                        message: "Gateway is not connected".to_string(),
-                    };
+                match guard.operator_state() {
+                    OperatorState::AwaitingApproval => {
+                        return IpcResponse::Error {
+                            code: "operator_awaiting_approval".to_string(),
+                            message: "Operator companion awaiting approval — run: openclaw devices approve"
+                                .to_string(),
+                        };
+                    }
+                    OperatorState::Connected => {}
+                    _ => {
+                        return IpcResponse::Error {
+                            code: "operator_disconnected".to_string(),
+                            message: "Operator companion disconnected".to_string(),
+                        };
+                    }
                 }
-                let Some(tx) = guard.gateway_tx() else {
+                let Some(tx) = guard.operator_tx() else {
                     return IpcResponse::Error {
-                        code: "not_connected".to_string(),
-                        message: "Gateway loop is not running".to_string(),
+                        code: "operator_disconnected".to_string(),
+                        message: "Operator companion loop is not running".to_string(),
                     };
                 };
-                (tx, guard.effective_chat_session_key())
+                (tx, guard.effective_operator_session_key())
             };
 
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-            if gw_tx
-                .send(GatewayCommand::SendPrompt {
+            if op_tx
+                .send(OperatorCommand::SendPrompt {
                     session_key: session_key.clone(),
                     message: trimmed.to_string(),
                     ack_tx,
@@ -941,8 +1052,8 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 .is_err()
             {
                 return IpcResponse::Error {
-                    code: "not_connected".to_string(),
-                    message: "Gateway loop is unavailable".to_string(),
+                    code: "operator_disconnected".to_string(),
+                    message: "Operator companion loop is unavailable".to_string(),
                 };
             }
 
@@ -953,12 +1064,13 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                     message: reason,
                 },
                 Ok(Err(_)) => IpcResponse::Error {
-                    code: "not_connected".to_string(),
-                    message: "Gateway disconnected before acknowledging prompt".to_string(),
+                    code: "operator_disconnected".to_string(),
+                    message: "Operator companion disconnected before acknowledging prompt"
+                        .to_string(),
                 },
                 Err(_) => IpcResponse::Error {
                     code: "timeout".to_string(),
-                    message: "timed out waiting for Gateway agent.request ack".to_string(),
+                    message: "timed out waiting for Gateway chat.send ack".to_string(),
                 },
             }
         }

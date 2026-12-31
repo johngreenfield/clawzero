@@ -17,6 +17,18 @@ pub const GATEWAY_CLIENT_MODE_NODE: &str = "node";
 /// Canonical OpenClaw node role.
 pub const GATEWAY_ROLE_NODE: &str = "node";
 
+/// Canonical OpenClaw companion operator client ID on Linux (`openclaw-linux`).
+pub const GATEWAY_CLIENT_ID_OPERATOR_LINUX: &str = "openclaw-linux";
+
+/// Canonical OpenClaw companion operator client mode (`backend`).
+pub const GATEWAY_CLIENT_MODE_BACKEND: &str = "backend";
+
+/// Canonical OpenClaw operator role.
+pub const GATEWAY_ROLE_OPERATOR: &str = "operator";
+
+/// Least-privilege scopes for the companion operator socket (no `operator.admin`).
+pub const GATEWAY_OPERATOR_SCOPES: &[&str] = &["operator.read", "operator.write", "operator.talk"];
+
 /// Safe maximum payload size for `node.invoke.result` (below OpenClaw's 200 KiB limit).
 pub const MAX_NODE_INVOKE_RESULT_BYTES: usize = 180 * 1024;
 
@@ -278,6 +290,35 @@ pub fn build_agent_request_frame(
     })
 }
 
+/// Build a `sessions.messages.subscribe` RPC frame conforming strictly to
+/// OpenClaw's closed-object `SessionsMessagesSubscribeParamsSchema` (`{ "key": ... }`).
+pub fn build_sessions_messages_subscribe_frame(id: impl Into<String>, key: &str) -> GatewayFrame {
+    GatewayFrame::Req(RequestFrame {
+        id: id.into(),
+        method: "sessions.messages.subscribe".to_string(),
+        params: Some(serde_json::json!({ "key": key })),
+    })
+}
+
+/// Build a `chat.send` RPC frame conforming strictly to OpenClaw's closed-object
+/// `ChatSendParamsSchema` (`{ "sessionKey", "message", "idempotencyKey" }` ONLY).
+pub fn build_chat_send_frame(
+    id: impl Into<String>,
+    session_key: &str,
+    message: &str,
+    idempotency_key: &str,
+) -> GatewayFrame {
+    GatewayFrame::Req(RequestFrame {
+        id: id.into(),
+        method: "chat.send".to_string(),
+        params: Some(serde_json::json!({
+            "sessionKey": session_key,
+            "message": message,
+            "idempotencyKey": idempotency_key,
+        })),
+    })
+}
+
 /// Outgoing `method: "node.invoke.result"` params (`NodeInvokeResultParamsSchema`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -418,11 +459,30 @@ pub fn detect_pairing_required(err: &ErrorShape) -> Option<Option<String>> {
         .and_then(Value::as_str)
         .map(ToString::to_string);
 
-    if matches!(details_code, Some("PAIRING_REQUIRED" | "NOT_PAIRED")) {
+    let details_reason = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str);
+
+    if matches!(
+        details_code,
+        Some("PAIRING_REQUIRED" | "NOT_PAIRED" | "ROLE_UPGRADE" | "SCOPE_UPGRADE")
+    ) {
         return Some(request_id);
     }
 
-    if matches!(err.code.as_str(), "NOT_PAIRED" | "PAIRING_REQUIRED") {
+    if matches!(
+        details_reason,
+        Some("not-paired" | "role-upgrade" | "scope-upgrade" | "metadata-upgrade")
+    ) {
+        return Some(request_id);
+    }
+
+    if matches!(
+        err.code.as_str(),
+        "NOT_PAIRED" | "PAIRING_REQUIRED" | "ROLE_UPGRADE" | "SCOPE_UPGRADE"
+    ) {
         return Some(request_id);
     }
 
@@ -430,6 +490,8 @@ pub fn detect_pairing_required(err: &ErrorShape) -> Option<Option<String>> {
     if msg_lower.contains("pairing required")
         || msg_lower.contains("not paired")
         || msg_lower.contains("pending approval")
+        || msg_lower.contains("role-upgrade")
+        || msg_lower.contains("scope-upgrade")
     {
         return Some(request_id);
     }
@@ -622,5 +684,60 @@ mod tests {
             serde_json::from_str(req_val["params"]["payloadJSON"].as_str().unwrap()).unwrap();
         assert_eq!(req_payload["sessionKey"], "node-abc123");
         assert_eq!(req_payload["message"], "Hello OpenClaw");
+    }
+
+    #[test]
+    fn strict_chat_send_and_sessions_subscribe_closed_object_schemas() {
+        let sub = build_sessions_messages_subscribe_frame("op-sub-1", "agent:main:node-abc123");
+        let sub_val = serde_json::to_value(&sub).expect("serialize sessions.messages.subscribe");
+        assert_eq!(sub_val["type"], "req");
+        assert_eq!(sub_val["method"], "sessions.messages.subscribe");
+        let sub_obj = sub_val["params"].as_object().expect("params object");
+        assert_eq!(sub_obj.len(), 1, "closedObject must only contain 'key'");
+        assert_eq!(sub_obj["key"], "agent:main:node-abc123");
+
+        let uuid = crate::identity::generate_uuid_v4();
+        assert_eq!(uuid.len(), 36);
+        let send = build_chat_send_frame("chat-1", "agent:main:node-abc123", "ping", &uuid);
+        let send_val = serde_json::to_value(&send).expect("serialize chat.send");
+        assert_eq!(send_val["type"], "req");
+        assert_eq!(send_val["method"], "chat.send");
+        let send_obj = send_val["params"].as_object().expect("params object");
+        assert_eq!(
+            send_obj.len(),
+            3,
+            "closedObject must ONLY contain sessionKey, message, idempotencyKey"
+        );
+        assert_eq!(send_obj["sessionKey"], "agent:main:node-abc123");
+        assert_eq!(send_obj["message"], "ping");
+        assert_eq!(send_obj["idempotencyKey"], uuid);
+        assert!(!send_obj["idempotencyKey"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn detects_operator_role_and_scope_upgrade_errors() {
+        let role_err = ErrorShape {
+            code: "UNAUTHORIZED".to_string(),
+            message: "pairing required (role-upgrade)".to_string(),
+            details: Some(serde_json::json!({
+                "reason": "role-upgrade",
+                "requestId": "op-req-9"
+            })),
+            retryable: Some(true),
+            retry_after_ms: None,
+        };
+        assert_eq!(
+            detect_pairing_required(&role_err),
+            Some(Some("op-req-9".to_string()))
+        );
+
+        let scope_err = ErrorShape {
+            code: "FORBIDDEN".to_string(),
+            message: "scope-upgrade pending approval".to_string(),
+            details: Some(serde_json::json!({ "reason": "scope-upgrade" })),
+            retryable: Some(true),
+            retry_after_ms: None,
+        };
+        assert_eq!(detect_pairing_required(&scope_err), Some(None));
     }
 }

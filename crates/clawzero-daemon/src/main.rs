@@ -4,6 +4,7 @@ use clawzero_common::config::ClawZeroConfig;
 use clawzero_common::identity::CredentialStore;
 use clawzero_common::ipc::IpcEndpoint;
 use clawzero_daemon::gateway::{run_gateway_loop, GatewayLoopConfig};
+use clawzero_daemon::operator::run_operator_loop;
 use clawzero_daemon::{
     run_notification_chime_loop, wait_for_shutdown_signal, DaemonState, IpcServer,
 };
@@ -14,9 +15,14 @@ async fn main() {
     let config_path = ClawZeroConfig::default_path();
     let credentials_path = CredentialStore::default_path();
     let (gateway_tx, gateway_rx) = mpsc::channel(16);
+    let (operator_tx, operator_rx) = mpsc::channel(16);
 
     let state = match DaemonState::load(config_path.clone(), credentials_path.clone()) {
-        Ok(state) => Arc::new(Mutex::new(state.with_gateway_tx(gateway_tx))),
+        Ok(state) => Arc::new(Mutex::new(
+            state
+                .with_gateway_tx(gateway_tx)
+                .with_operator_tx(operator_tx),
+        )),
         Err(err) => {
             eprintln!(
                 "clawzero-daemon: failed to initialize state (config={}, credentials={}): {err}",
@@ -64,6 +70,18 @@ async fn main() {
         .await;
     });
 
+    let op_state = Arc::clone(&state);
+    let op_shutdown = shutdown_rx.clone();
+    let operator_task = tokio::spawn(async move {
+        run_operator_loop(
+            op_state,
+            operator_rx,
+            op_shutdown,
+            GatewayLoopConfig::default(),
+        )
+        .await;
+    });
+
     let chime_state = Arc::clone(&state);
     let chime_shutdown = shutdown_rx.clone();
     let chime_task = tokio::spawn(async move {
@@ -92,6 +110,7 @@ async fn main() {
     }
 
     let _ = gateway_task.await;
+    let _ = operator_task.await;
     let _ = chime_task.await;
     println!("clawzero-daemon: shut down cleanly");
 }

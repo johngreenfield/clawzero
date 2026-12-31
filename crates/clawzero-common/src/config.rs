@@ -128,6 +128,8 @@ pub struct GatewayProfile {
     pub tls_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<DeviceGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_device_token: Option<String>,
 }
 
 impl fmt::Debug for GatewayProfile {
@@ -138,6 +140,10 @@ impl fmt::Debug for GatewayProfile {
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
             .field("tls_fingerprint", &self.tls_fingerprint)
             .field("grant", &self.grant)
+            .field(
+                "operator_device_token",
+                &self.operator_device_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -293,6 +299,7 @@ impl ClawZeroConfig {
             token: None,
             tls_fingerprint: cred_pin.map(ToString::to_string),
             grant: cred_grant.cloned(),
+            operator_device_token: None,
         });
         self.active_profile = 0;
         self.gateway_url = Some(url_owned);
@@ -475,6 +482,7 @@ mod tests {
                 token: Some("tok-secret".to_string()),
                 tls_fingerprint: None,
                 grant: None,
+                operator_device_token: Some("op-tok-secret".to_string()),
             }],
             active_profile: 0,
             capabilities: CapabilityConfig {
@@ -585,5 +593,49 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backwards_compatible_profile_without_operator_token_preserves_device_token() {
+        let old_json = r#"{
+            "gateway_url": "wss://openclaw.example.com",
+            "profiles": [{
+                "name": "home",
+                "gateway_url": "wss://openclaw.example.com",
+                "grant": {
+                    "deviceToken": "node-role-token-123",
+                    "role": "node",
+                    "scopes": []
+                }
+            }],
+            "active_profile": 0
+        }"#;
+        let mut parsed: ClawZeroConfig = serde_json::from_str(old_json)
+            .expect("deserialize old config without operator_device_token");
+        assert_eq!(parsed.profiles.len(), 1);
+        assert!(parsed.profiles[0].operator_device_token.is_none());
+        assert_eq!(
+            parsed.profiles[0]
+                .grant
+                .as_ref()
+                .map(|g| g.device_token.as_str()),
+            Some("node-role-token-123")
+        );
+
+        // Saving operator_device_token must preserve node device_token
+        parsed.profiles[0].operator_device_token = Some("operator-role-token-456".to_string());
+        let reserialized = serde_json::to_string(&parsed).expect("serialize");
+        let reloaded: ClawZeroConfig = serde_json::from_str(&reserialized).expect("re-parse");
+        assert_eq!(
+            reloaded.profiles[0]
+                .grant
+                .as_ref()
+                .map(|g| g.device_token.as_str()),
+            Some("node-role-token-123")
+        );
+        assert_eq!(
+            reloaded.profiles[0].operator_device_token.as_deref(),
+            Some("operator-role-token-456")
+        );
     }
 }

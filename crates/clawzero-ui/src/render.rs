@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clawzero_common::ipc::{
-    ConnectionState, DiscoveredGateway, MessageDirection, NotificationPriority,
+    ConnectionState, DiscoveredGateway, MessageDirection, NotificationPriority, OperatorState,
 };
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
@@ -1006,7 +1006,21 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
         .as_ref()
         .map(|s| s.awaiting_reply)
         .unwrap_or(false);
-    if awaiting {
+    let op_awaiting_approval = state
+        .status
+        .as_ref()
+        .map(|s| s.operator_state == OperatorState::AwaitingApproval)
+        .unwrap_or(false);
+    if op_awaiting_approval {
+        let warn_style = MonoTextStyle::new(&FONT_5X8, BADGE_PAIRING);
+        let _ = Text::with_baseline(
+            "Approve operator on GW",
+            Point::new(146, 24),
+            warn_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else if awaiting {
         let think_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
         let _ = Text::with_baseline(
             "Thinking...",
@@ -1016,7 +1030,7 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
         )
         .draw(canvas);
     }
-    if !state.notifications.is_empty() {
+    if !state.notifications.is_empty() && !op_awaiting_approval {
         let _ = Text::with_baseline(
             "[Del:Clear]",
             Point::new(258, 24),
@@ -1027,12 +1041,24 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
     }
 
     if state.notifications.is_empty() {
+        let (title, body) = if op_awaiting_approval {
+            ("Approve operator on GW", "Run: openclaw devices approve")
+        } else {
+            (
+                "No messages yet",
+                "Press P to prompt OpenClaw, or await alerts.",
+            )
+        };
         draw_alert_box(
             canvas,
             52,
-            BORDER_COLOR,
-            "No messages yet",
-            "Press P to prompt OpenClaw, or await alerts.",
+            if op_awaiting_approval {
+                BADGE_PAIRING
+            } else {
+                BORDER_COLOR
+            },
+            title,
+            body,
         );
     } else {
         let now_secs = SystemTime::now()
