@@ -1299,16 +1299,17 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
 /// Finalize an active PTT recording: enforce the `< 350 ms` short-tap guard, optionally play a
 /// subtle end-tick, transcribe via STT asynchronously, and dispatch via `chat.send` (`PromptOrigin::Voice`).
 async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
-    let handle = {
+    let (handle, trim_start_ms) = {
         let mut guard = state.lock().await;
-        guard.ptt_capture.take()
+        let trim = guard.config.voice.effective_ptt_trim_start_ms();
+        (guard.ptt_capture.take(), trim)
     };
     let Some(handle) = handle else {
         return;
     };
 
-    let (wav_bytes, elapsed_ms) = match handle.stop().await {
-        Ok(pair) => pair,
+    let (wav_bytes, elapsed_ms, report) = match handle.stop(trim_start_ms).await {
+        Ok(triple) => triple,
         Err(err) => {
             let mut guard = state.lock().await;
             guard.voice_state = VoiceState::Idle;
@@ -1346,9 +1347,15 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
                 .await;
         }
 
+        let stt_started = Instant::now();
         let transcript = match transcribe_wav(&voice_cfg, &wav_bytes).await {
             Ok(t) => t,
             Err(err) => {
+                let stt_ms = stt_started.elapsed().as_millis();
+                eprintln!(
+                    "ptt: raw_ms={elapsed_ms} trimmed_samples={} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars=0",
+                    report.trimmed_samples, report.peak_before, report.peak_after, report.gain
+                );
                 eprintln!("clawzero-daemon: STT transcription failed: {err}");
                 let mut guard = state.lock().await;
                 guard.voice_state = VoiceState::Idle;
@@ -1356,8 +1363,16 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
                 return;
             }
         };
-
+        let stt_ms = stt_started.elapsed().as_millis();
         let trimmed = transcript.trim();
+        eprintln!(
+            "ptt: raw_ms={elapsed_ms} trimmed_samples={} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars={}",
+            report.trimmed_samples,
+            report.peak_before,
+            report.peak_after,
+            report.gain,
+            trimmed.chars().count()
+        );
         if trimmed.is_empty() {
             let mut guard = state.lock().await;
             guard.voice_state = VoiceState::Idle;
@@ -1474,6 +1489,7 @@ async fn run_tts_synthesis_and_playback(
         Err("Operator companion disconnected".to_string())
     };
 
+    let lead_in_ms = voice_cfg.effective_tts_lead_in_ms();
     let play_result = match synth_result {
         Ok(wav_bytes) => {
             if cancel.load(Ordering::Relaxed) {
@@ -1483,6 +1499,7 @@ async fn run_tts_synthesis_and_playback(
                     &audio_engine,
                     &audio_device,
                     &wav_bytes,
+                    lead_in_ms,
                     Arc::clone(&cancel),
                 )
                 .await

@@ -215,14 +215,17 @@ impl AudioEngine {
     }
 
     /// Play an arbitrary validated 16-bit PCM WAV buffer (16 kHz / 24 kHz / 44.1 kHz / 48 kHz,
-    /// mono or stereo, with any extra RIFF chunks skipped) with immediate barge-in cancellation.
+    /// mono or stereo, with any extra RIFF chunks skipped) with optional leading silence pad
+    /// and immediate barge-in cancellation.
     pub async fn play_wav_interruptible(
         &self,
         device: &str,
         wav: &[u8],
+        lead_in_ms: u32,
         cancel: Arc<AtomicBool>,
     ) -> Result<u64, AudioError> {
-        let parsed = parse_wav_pcm16(wav, MAX_TTS_WAV_BYTES)?;
+        let padded = prepend_wav_lead_in_silence(wav, lead_in_ms)?;
+        let parsed = parse_wav_pcm16(&padded, MAX_TTS_WAV_BYTES)?;
         if cancel.load(Ordering::Relaxed) {
             return Ok(0);
         }
@@ -230,10 +233,19 @@ impl AudioEngine {
         if cancel.load(Ordering::Relaxed) {
             return Ok(0);
         }
-        let pcm = &wav[parsed.pcm_offset..parsed.pcm_offset + parsed.pcm_len];
+        let pcm = &padded[parsed.pcm_offset..parsed.pcm_offset + parsed.pcm_len];
         play_pcm_interruptible(device, pcm, parsed.sample_rate, parsed.channels, cancel).await?;
         Ok(parsed.duration_ms)
     }
+}
+
+/// Summary metrics emitted by [`condition_ptt_pcm_with_report`] for diagnostic logging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PttConditionReport {
+    pub trimmed_samples: usize,
+    pub peak_before: u16,
+    pub peak_after: u16,
+    pub gain: f64,
 }
 
 /// Active Push-to-Talk microphone capture handle holding the ALSA lock until stopped or cancelled.
@@ -268,8 +280,12 @@ impl PttCaptureHandle {
         self.finished_flag.load(Ordering::SeqCst)
     }
 
-    /// Stop capture, close the mic, and return `(wav_bytes, elapsed_ms)`.
-    pub async fn stop(self) -> Result<(Vec<u8>, u64), AudioError> {
+    /// Stop capture gracefully, condition the PCM (trim ES8389 startup pop, DC removal,
+    /// 10 ms fade-in, bounded peak normalization), and return `(wav_bytes, elapsed_ms, report)`.
+    pub async fn stop(
+        self,
+        trim_start_ms: u32,
+    ) -> Result<(Vec<u8>, u64, PttConditionReport), AudioError> {
         let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
         self.stop_flag.store(true, Ordering::SeqCst);
         let pcm = self
@@ -277,9 +293,21 @@ impl PttCaptureHandle {
             .await
             .map_err(|e| AudioError::Unavailable(format!("PTT capture task failed: {e}")))??;
         drop(self._guard);
-        let aligned_len = pcm.len() & !1;
-        let wav = build_wav_pcm16_mono(&pcm[..aligned_len], DEFAULT_AUDIO_SAMPLE_RATE);
-        Ok((wav, elapsed_ms))
+
+        let samples: Vec<i16> = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        let (conditioned, report) =
+            condition_ptt_pcm_with_report(&samples, DEFAULT_AUDIO_SAMPLE_RATE, trim_start_ms);
+        let mut conditioned_bytes = Vec::with_capacity(conditioned.len() * 2);
+        for s in conditioned {
+            conditioned_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav = build_wav_pcm16_mono(&conditioned_bytes, DEFAULT_AUDIO_SAMPLE_RATE);
+        Ok((wav, elapsed_ms, report))
     }
 
     /// Cancel capture immediately and discard recorded audio.
@@ -539,13 +567,13 @@ pub fn parse_play_params(params_json: Option<&str>) -> Result<ParsedPlayInput, A
     }
 }
 
-/// Prepend a valid 44-byte RIFF/WAVE header to mono 16-bit little-endian PCM bytes.
-pub fn build_wav_pcm16_mono(pcm_bytes: &[u8], sample_rate: u32) -> Vec<u8> {
-    let data_len = (pcm_bytes.len() & !1) as u32;
+/// Prepend a valid 44-byte RIFF/WAVE header to 16-bit little-endian PCM bytes (`channels` = 1 or 2).
+pub fn build_wav_pcm16(pcm_bytes: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let block_align: u16 = channels.saturating_mul(2);
+    let align_usize = usize::from(block_align).max(2);
+    let data_len = ((pcm_bytes.len() / align_usize) * align_usize) as u32;
     let riff_size = 36u32.saturating_add(data_len);
-    let channels: u16 = 1;
     let bits_per_sample: u16 = 16;
-    let block_align: u16 = channels * (bits_per_sample / 8);
     let byte_rate: u32 = sample_rate.saturating_mul(u32::from(block_align));
 
     let mut out = Vec::with_capacity(44 + data_len as usize);
@@ -564,6 +592,124 @@ pub fn build_wav_pcm16_mono(pcm_bytes: &[u8], sample_rate: u32) -> Vec<u8> {
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(&pcm_bytes[..data_len as usize]);
     out
+}
+
+/// Prepend a valid 44-byte RIFF/WAVE header to mono 16-bit little-endian PCM bytes.
+pub fn build_wav_pcm16_mono(pcm_bytes: &[u8], sample_rate: u32) -> Vec<u8> {
+    build_wav_pcm16(pcm_bytes, sample_rate, 1)
+}
+
+/// Prepend `lead_in_ms` milliseconds of zero-filled PCM silence to a validated 16-bit PCM WAV,
+/// matching its sample rate and channel count and updating RIFF/data chunk sizes accurately.
+pub fn prepend_wav_lead_in_silence(wav: &[u8], lead_in_ms: u32) -> Result<Vec<u8>, AudioError> {
+    let parsed = parse_wav_pcm16(wav, MAX_TTS_WAV_BYTES)?;
+    let pcm = &wav[parsed.pcm_offset..parsed.pcm_offset + parsed.pcm_len];
+    let lead_frames = (u64::from(parsed.sample_rate) * u64::from(lead_in_ms)) / 1000;
+    let lead_bytes = (lead_frames as usize)
+        .saturating_mul(usize::from(parsed.channels))
+        .saturating_mul(2);
+    let total_pcm = lead_bytes.saturating_add(pcm.len());
+    if total_pcm.saturating_add(44) > MAX_TTS_WAV_BYTES {
+        return Err(AudioError::PayloadTooLarge(format!(
+            "padded WAV ({} bytes) exceeds {} byte limit",
+            total_pcm.saturating_add(44),
+            MAX_TTS_WAV_BYTES
+        )));
+    }
+    let mut padded_pcm = vec![0u8; total_pcm];
+    padded_pcm[lead_bytes..].copy_from_slice(pcm);
+    Ok(build_wav_pcm16(
+        &padded_pcm,
+        parsed.sample_rate,
+        parsed.channels,
+    ))
+}
+
+/// Condition captured 16-bit mono PTT PCM for ES8389 hardware:
+/// 1. Trim `trim_start_ms` startup pop (only if at least 250 ms of audio remains).
+/// 2. Remove DC offset (subtract mean).
+/// 3. Apply a smooth 10 ms linear fade-in.
+/// 4. Apply bounded peak normalization (only if `peak >= 60`, target `23000`, gain `1.0..=32.0`).
+pub fn condition_ptt_pcm(samples: &[i16], sample_rate: u32, trim_start_ms: u32) -> Vec<i16> {
+    condition_ptt_pcm_with_report(samples, sample_rate, trim_start_ms).0
+}
+
+/// Same as [`condition_ptt_pcm`], also returning [`PttConditionReport`] metrics for logging.
+pub fn condition_ptt_pcm_with_report(
+    samples: &[i16],
+    sample_rate: u32,
+    trim_start_ms: u32,
+) -> (Vec<i16>, PttConditionReport) {
+    if samples.is_empty() {
+        return (
+            Vec::new(),
+            PttConditionReport {
+                trimmed_samples: 0,
+                peak_before: 0,
+                peak_after: 0,
+                gain: 1.0,
+            },
+        );
+    }
+
+    // 1. Trim ES8389 startup pop if enough audio remains (keep at least 250 ms intact).
+    let trim_samples = ((u64::from(sample_rate) * u64::from(trim_start_ms)) / 1000) as usize;
+    let min_keep = (sample_rate / 4) as usize;
+    let (slice, trimmed_samples) = if trim_samples > 0 && samples.len() > trim_samples + min_keep {
+        (&samples[trim_samples..], trim_samples)
+    } else {
+        (samples, 0)
+    };
+
+    // 2. DC offset removal.
+    let sum: f64 = slice.iter().map(|&s| f64::from(s)).sum();
+    let mean = sum / (slice.len() as f64);
+    let mut out: Vec<i16> = slice
+        .iter()
+        .map(|&s| {
+            (f64::from(s) - mean)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        })
+        .collect();
+
+    // 3. 10 ms linear fade-in after trimming.
+    let fade_samples = (((u64::from(sample_rate) * 10) / 1000) as usize).min(out.len());
+    if fade_samples > 0 {
+        for (i, sample) in out.iter_mut().take(fade_samples).enumerate() {
+            let scale = (i as f64) / (fade_samples as f64);
+            *sample = (f64::from(*sample) * scale)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        }
+    }
+
+    // 4. Bounded peak normalization (silence floor guard: peak >= 60).
+    let peak_before = out.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    let gain = if peak_before >= 60 {
+        (23_000.0 / f64::from(peak_before)).clamp(1.0, 32.0)
+    } else {
+        1.0
+    };
+
+    if gain > 1.0 {
+        for sample in &mut out {
+            *sample = (f64::from(*sample) * gain)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        }
+    }
+
+    let peak_after = out.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
+    (
+        out,
+        PttConditionReport {
+            trimmed_samples,
+            peak_before,
+            peak_after,
+            gain,
+        },
+    )
 }
 
 /// Parsed 16-bit PCM RIFF/WAVE header metadata and data slice bounds.
@@ -1006,16 +1152,32 @@ async fn capture_ptt_pcm_stream(
     let mut pcm = Vec::with_capacity(64 * 1024);
     let mut chunk = [0u8; 1024]; // ~32 ms at 16 kHz S16_LE mono
     let deadline = Instant::now() + Duration::from_secs(u64::from(max_secs));
+    let mut sigint_deadline: Option<Instant> = None;
 
     loop {
-        if stop_flag.load(Ordering::Relaxed)
-            || pcm.len() >= max_pcm_bytes
-            || Instant::now() >= deadline
+        if sigint_deadline.is_none()
+            && (stop_flag.load(Ordering::Relaxed)
+                || pcm.len() >= max_pcm_bytes
+                || Instant::now() >= deadline)
         {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            break;
+            // Send SIGINT so arecord flushes its final buffered PCM to stdout cleanly,
+            // waiting up to 400 ms before falling back to SIGKILL.
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGINT);
+                }
+            }
+            sigint_deadline = Some(Instant::now() + Duration::from_millis(400));
         }
+
+        if let Some(grace_end) = sigint_deadline {
+            if Instant::now() >= grace_end {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break;
+            }
+        }
+
         match tokio::time::timeout(Duration::from_millis(30), stdout.read(&mut chunk)).await {
             Ok(Ok(0)) => {
                 let _ = child.wait().await;
@@ -1024,6 +1186,11 @@ async fn capture_ptt_pcm_stream(
             Ok(Ok(n)) => {
                 let remaining = max_pcm_bytes.saturating_sub(pcm.len());
                 pcm.extend_from_slice(&chunk[..n.min(remaining)]);
+                if pcm.len() >= max_pcm_bytes {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                }
             }
             Ok(Err(err)) => {
                 let _ = child.kill().await;
@@ -1033,7 +1200,7 @@ async fn capture_ptt_pcm_stream(
                 )));
             }
             Err(_) => {
-                // Poll stop_flag every 30 ms while waiting for next PCM chunk.
+                // Poll stop_flag / SIGINT grace deadline every 30 ms.
             }
         }
     }
@@ -1460,5 +1627,81 @@ mod tests {
         // 3. Reject MP3 / non-WAV bytes cleanly
         let mp3_header = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00".repeat(5);
         assert!(parse_wav_pcm16(&mp3_header, MAX_TTS_WAV_BYTES).is_err());
+    }
+
+    #[test]
+    fn prepends_650ms_lead_in_silence_to_24khz_wav_accurately() {
+        let orig_pcm = vec![0x2Au8; 4_800]; // 100 ms at 24 kHz 16-bit mono
+        let wav24 = build_wav_pcm16_mono(&orig_pcm, 24_000);
+        let padded = prepend_wav_lead_in_silence(&wav24, 650).expect("prepend 650 ms");
+
+        // 650 ms at 24,000 Hz mono 16-bit = 15,600 frames = 31,200 zero bytes
+        let expected_lead_bytes = 31_200usize;
+        assert_eq!(padded.len(), 44 + expected_lead_bytes + orig_pcm.len());
+
+        let riff_size = u32::from_le_bytes([padded[4], padded[5], padded[6], padded[7]]) as usize;
+        assert_eq!(riff_size, padded.len() - 8);
+
+        let parsed = parse_wav_pcm16(&padded, MAX_TTS_WAV_BYTES).expect("re-parse padded WAV");
+        assert_eq!(parsed.sample_rate, 24_000);
+        assert_eq!(parsed.channels, 1);
+        assert_eq!(parsed.pcm_len, expected_lead_bytes + orig_pcm.len());
+        assert_eq!(parsed.duration_ms, 750);
+        assert!(
+            padded[parsed.pcm_offset..parsed.pcm_offset + expected_lead_bytes]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(
+            &padded[parsed.pcm_offset + expected_lead_bytes..],
+            orig_pcm.as_slice()
+        );
+    }
+
+    #[test]
+    fn conditions_ptt_pcm_trims_pop_normalizes_quiet_speech_and_guards_silence_and_loud() {
+        let sr = 16_000u32;
+        let pop_samples = (sr as usize * 250) / 1000; // 4000 samples (0..250 ms)
+        let speech_samples = sr as usize; // 1.0 s of speech after pop
+
+        // 1. Startup pop (32767) in 0..250 ms + peak=200 sine wave -> trims pop, boosts 32x to ~6400
+        let mut quiet = Vec::with_capacity(pop_samples + speech_samples);
+        quiet.resize(pop_samples, 0);
+        quiet[100] = 32_767;
+        quiet[200] = -32_767;
+        for i in 0..speech_samples {
+            let s = (2.0 * PI * 440.0 * (i as f64) / f64::from(sr)).sin() * 200.0;
+            quiet.push(s.round() as i16);
+        }
+        let (out_quiet, rep_quiet) = condition_ptt_pcm_with_report(&quiet, sr, 250);
+        assert_eq!(rep_quiet.trimmed_samples, pop_samples);
+        assert_eq!(out_quiet.len(), speech_samples);
+        assert_eq!(out_quiet[0], 0, "10 ms fade-in must start at 0");
+        assert!((rep_quiet.gain - 32.0).abs() < 1e-6);
+        assert!(
+            (6350..=6450).contains(&rep_quiet.peak_after),
+            "expected ~6400 peak after 32x boost, got {}",
+            rep_quiet.peak_after
+        );
+
+        // 2. Dead-room noise (peak=40) must NOT be amplified (gain == 1.0)
+        let mut silent = vec![0i16; pop_samples + speech_samples];
+        for (i, s) in silent[pop_samples..].iter_mut().enumerate() {
+            *s = if i % 2 == 0 { 40 } else { -40 };
+        }
+        let (_, rep_silent) = condition_ptt_pcm_with_report(&silent, sr, 250);
+        assert_eq!(rep_silent.gain, 1.0);
+        assert!(rep_silent.peak_after <= 40);
+
+        // 3. Loud close speech (peak=25000) stays unclipped (gain == 1.0)
+        let mut loud = vec![0i16; pop_samples + speech_samples];
+        for (i, s) in loud[pop_samples..].iter_mut().enumerate() {
+            let v = (2.0 * PI * 300.0 * (i as f64) / f64::from(sr)).sin() * 25_000.0;
+            *s = v.round() as i16;
+        }
+        let (out_loud, rep_loud) = condition_ptt_pcm_with_report(&loud, sr, 250);
+        assert_eq!(rep_loud.gain, 1.0);
+        assert!(rep_loud.peak_after <= 25_000);
+        assert!(!out_loud.iter().any(|&s| s == i16::MAX || s == i16::MIN));
     }
 }

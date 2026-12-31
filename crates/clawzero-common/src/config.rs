@@ -185,6 +185,18 @@ pub const MIN_PTT_MAX_SECS: u32 = 5;
 /// Maximum allowed Push-to-Talk max duration in seconds.
 pub const MAX_PTT_MAX_SECS: u32 = 60;
 
+/// Default leading silence (ms) prepended to TTS WAV playback so ES8389 unmutes cleanly.
+pub const DEFAULT_TTS_LEAD_IN_MS: u32 = 650;
+
+/// Maximum configurable TTS lead-in silence in milliseconds.
+pub const MAX_TTS_LEAD_IN_MS: u32 = 1_500;
+
+/// Default startup transient trim (ms) dropped from the start of PTT capture (ES8389 ADC pop).
+pub const DEFAULT_PTT_TRIM_START_MS: u32 = 250;
+
+/// Maximum configurable PTT startup trim in milliseconds.
+pub const MAX_PTT_TRIM_START_MS: u32 = 1_000;
+
 fn default_stt_model() -> String {
     DEFAULT_STT_MODEL.to_string()
 }
@@ -195,6 +207,14 @@ fn default_stt_language() -> Option<String> {
 
 fn default_ptt_max_secs() -> u32 {
     DEFAULT_PTT_MAX_SECS
+}
+
+fn default_tts_lead_in_ms() -> u32 {
+    DEFAULT_TTS_LEAD_IN_MS
+}
+
+fn default_ptt_trim_start_ms() -> u32 {
+    DEFAULT_PTT_TRIM_START_MS
 }
 
 /// Push-to-Talk STT and spoken reply TTS configuration.
@@ -231,6 +251,12 @@ pub struct VoiceConfig {
     /// Optional voice name used only when `tts_url` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tts_voice: Option<String>,
+    /// Leading silence (ms) prepended to TTS WAV playback for ES8389 amp unmute (`0..=1500`).
+    #[serde(default = "default_tts_lead_in_ms")]
+    pub tts_lead_in_ms: u32,
+    /// Startup transient (ms) trimmed from the start of PTT capture for ES8389 ADC pop (`0..=1000`).
+    #[serde(default = "default_ptt_trim_start_ms")]
+    pub ptt_trim_start_ms: u32,
 }
 
 impl Default for VoiceConfig {
@@ -245,6 +271,8 @@ impl Default for VoiceConfig {
             tts_url: None,
             tts_model: None,
             tts_voice: None,
+            tts_lead_in_ms: DEFAULT_TTS_LEAD_IN_MS,
+            ptt_trim_start_ms: DEFAULT_PTT_TRIM_START_MS,
         }
     }
 }
@@ -253,6 +281,16 @@ impl VoiceConfig {
     /// Return `ptt_max_secs` clamped safely to `5..=60`.
     pub fn effective_ptt_max_secs(&self) -> u32 {
         self.ptt_max_secs.clamp(MIN_PTT_MAX_SECS, MAX_PTT_MAX_SECS)
+    }
+
+    /// Return `tts_lead_in_ms` clamped safely to `0..=1500`.
+    pub fn effective_tts_lead_in_ms(&self) -> u32 {
+        self.tts_lead_in_ms.min(MAX_TTS_LEAD_IN_MS)
+    }
+
+    /// Return `ptt_trim_start_ms` clamped safely to `0..=1000`.
+    pub fn effective_ptt_trim_start_ms(&self) -> u32 {
+        self.ptt_trim_start_ms.min(MAX_PTT_TRIM_START_MS)
     }
 
     /// Return `true` when a non-empty `stt_url` is configured.
@@ -279,6 +317,8 @@ impl fmt::Debug for VoiceConfig {
             .field("tts_url", &self.tts_url)
             .field("tts_model", &self.tts_model)
             .field("tts_voice", &self.tts_voice)
+            .field("tts_lead_in_ms", &self.tts_lead_in_ms)
+            .field("ptt_trim_start_ms", &self.ptt_trim_start_ms)
             .finish()
     }
 }
@@ -764,15 +804,21 @@ mod tests {
         assert_eq!(parsed.voice.stt_model, DEFAULT_STT_MODEL);
         assert_eq!(parsed.voice.stt_language.as_deref(), Some("en"));
         assert_eq!(parsed.voice.ptt_max_secs, 30);
+        assert_eq!(parsed.voice.tts_lead_in_ms, 650);
+        assert_eq!(parsed.voice.ptt_trim_start_ms, 250);
         assert!(!parsed.voice.is_stt_configured());
 
         let with_key = VoiceConfig {
             stt_url: Some("https://speaches.example.com/v1/audio/transcriptions".to_string()),
             stt_api_key: Some("super-secret-stt-key-123".to_string()),
             ptt_max_secs: 120,
+            tts_lead_in_ms: 9_999,
+            ptt_trim_start_ms: 5_000,
             ..VoiceConfig::default()
         };
         assert_eq!(with_key.effective_ptt_max_secs(), 60);
+        assert_eq!(with_key.effective_tts_lead_in_ms(), 1_500);
+        assert_eq!(with_key.effective_ptt_trim_start_ms(), 1_000);
         assert!(with_key.is_stt_configured());
         let dbg = format!("{with_key:?}");
         assert!(!dbg.contains("super-secret-stt-key-123"));

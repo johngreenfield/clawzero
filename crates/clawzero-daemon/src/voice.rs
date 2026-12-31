@@ -530,18 +530,19 @@ pub async fn synthesize_direct_wav(voice: &VoiceConfig, text: &str) -> Result<Ve
     Ok(resp_bytes)
 }
 
-/// Play a WAV buffer over ALSA using `audio` with barge-in cancellation.
+/// Play a WAV buffer over ALSA using `audio` with `lead_in_ms` silence pad and barge-in cancellation.
 pub async fn play_tts_wav_interruptible(
     audio: &AudioEngine,
     device: &str,
     wav_bytes: &[u8],
+    lead_in_ms: u32,
     cancel: Arc<AtomicBool>,
 ) -> Result<u64, String> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(0);
     }
     audio
-        .play_wav_interruptible(device, wav_bytes, cancel)
+        .play_wav_interruptible(device, wav_bytes, lead_in_ms, cancel)
         .await
         .map_err(|e| e.message().to_string())
 }
