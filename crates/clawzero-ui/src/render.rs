@@ -2,6 +2,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clawzero_common::ipc::{
     ConnectionState, DiscoveredGateway, MessageDirection, NotificationPriority, OperatorState,
+    VoiceState,
 };
 use clawzero_common::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use embedded_graphics::{
@@ -458,6 +459,11 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
         .as_ref()
         .map(|s| s.sensors_enabled)
         .unwrap_or(false);
+    let tts_typed = state
+        .status
+        .as_ref()
+        .map(|s| s.tts_for_typed_prompts)
+        .unwrap_or(false);
 
     let start = state.caps_scroll;
     let end = (start + CAPS_VISIBLE_ROWS).min(total);
@@ -554,6 +560,14 @@ fn draw_capabilities_screen(state: &AppState, canvas: &mut Canvas) {
                 if sens_on { BADGE_ONLINE } else { TEXT_MUTED },
             ),
             11 => ("[RUN]".to_string(), ACCENT_CYAN),
+            12 => (
+                if tts_typed {
+                    "[ ON]".to_string()
+                } else {
+                    "[OFF]".to_string()
+                },
+                if tts_typed { BADGE_ONLINE } else { TEXT_MUTED },
+            ),
             _ => (String::new(), TEXT_MUTED),
         };
         let val_x = (DISPLAY_WIDTH as i32) - 10 - (val_text.len() as i32) * 6;
@@ -1011,7 +1025,39 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
         .as_ref()
         .map(|s| s.operator_state == OperatorState::AwaitingApproval)
         .unwrap_or(false);
-    if op_awaiting_approval {
+    let voice_state = state
+        .status
+        .as_ref()
+        .map(|s| s.voice_state)
+        .unwrap_or(VoiceState::Idle);
+    let ptt_elapsed_ms = state.status.as_ref().map(|s| s.ptt_elapsed_ms).unwrap_or(0);
+    let voice_error = state.status.as_ref().and_then(|s| s.voice_error.as_deref());
+
+    if voice_state == VoiceState::Recording {
+        let secs = (ptt_elapsed_ms as f32) / 1000.0;
+        let rec_txt = format!("REC {secs:04.1}s [Rel=Send Esc=Stop]");
+        let rec_style = MonoTextStyle::new(&FONT_5X8, BADGE_OFFLINE);
+        let _ = Text::with_baseline(&rec_txt, Point::new(146, 24), rec_style, Baseline::Top)
+            .draw(canvas);
+    } else if voice_state == VoiceState::Transcribing {
+        let tr_style = MonoTextStyle::new(&FONT_5X8, ACCENT_CYAN);
+        let _ = Text::with_baseline(
+            "Transcribing...",
+            Point::new(236, 24),
+            tr_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else if voice_state == VoiceState::Speaking {
+        let spk_style = MonoTextStyle::new(&FONT_5X8, BADGE_ONLINE);
+        let _ = Text::with_baseline(
+            "Speaking... [Esc=Stop]",
+            Point::new(200, 24),
+            spk_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
+    } else if op_awaiting_approval {
         let warn_style = MonoTextStyle::new(&FONT_5X8, BADGE_PAIRING);
         let _ = Text::with_baseline(
             "Approve operator on GW",
@@ -1029,8 +1075,21 @@ fn draw_messages_screen(state: &AppState, canvas: &mut Canvas) {
             Baseline::Top,
         )
         .draw(canvas);
+    } else if let Some(err) = voice_error {
+        let err_style = MonoTextStyle::new(&FONT_5X8, BADGE_OFFLINE);
+        let _ = Text::with_baseline(
+            &truncate_str(err, 32),
+            Point::new(150, 24),
+            err_style,
+            Baseline::Top,
+        )
+        .draw(canvas);
     }
-    if !state.notifications.is_empty() && !op_awaiting_approval {
+    if !state.notifications.is_empty()
+        && !op_awaiting_approval
+        && voice_state == VoiceState::Idle
+        && voice_error.is_none()
+    {
         let _ = Text::with_baseline(
             "[Del:Clear]",
             Point::new(258, 24),
@@ -1419,7 +1478,18 @@ fn draw_footer_bar(state: &AppState, canvas: &mut Canvas) {
                 Screen::Messages if state.active_message_id.is_some() => {
                     "F/X:Scroll   ESC:Back to Messages"
                 }
-                Screen::Messages => "Z/C:Tab F/X:Sel Enter:Open P:Prompt H:Help",
+                Screen::Messages => {
+                    let stt_on = state
+                        .status
+                        .as_ref()
+                        .map(|s| s.stt_configured)
+                        .unwrap_or(false);
+                    if stt_on {
+                        "Z/C:Tab F/X:Sel P:Type Hold Space:Talk"
+                    } else {
+                        "Z/C:Tab F/X:Sel Enter:Open P:Prompt H:Help"
+                    }
+                }
                 _ => "Z/C:Tab F/X:Move Enter:Sel H:Help ESC:Exit",
             },
         }

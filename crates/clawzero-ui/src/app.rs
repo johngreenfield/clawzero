@@ -2,7 +2,9 @@ use clawzero_common::config::{
     next_camera_quality_preset, next_camera_rotation_preset, CameraResolution,
     DEFAULT_CAMERA_QUALITY, DEFAULT_CAMERA_ROTATION,
 };
-use clawzero_common::ipc::{Capability, DiscoveredGateway, NodeStatus, NotificationEntry};
+use clawzero_common::ipc::{
+    Capability, DiscoveredGateway, NodeStatus, NotificationEntry, VoiceState,
+};
 use clawzero_common::transport::{
     decode_pairing_setup_code, validate_gateway_url, PairingSetupPayload,
 };
@@ -59,6 +61,11 @@ pub enum UiEvent {
     Back,
     Char(char),
     Backspace,
+    SpacePress,
+    #[allow(dead_code)]
+    SpaceRepeat,
+    #[allow(dead_code)]
+    SpaceRelease,
 }
 
 /// Side-effect requested by the pure UI state machine for the async loop to execute.
@@ -97,6 +104,13 @@ pub enum UiAction {
     ClearNotifications,
     SendPrompt {
         message: String,
+    },
+    PttStart,
+    PttStop,
+    PttCancel,
+    TtsStop,
+    SetTtsForTypedPrompts {
+        enabled: bool,
     },
     ProbeExpansion,
     ProbeGrove,
@@ -167,6 +181,7 @@ pub const CAPS_MENU_ITEMS: &[&str] = &[
     "Probe Exp Cap",
     "Sens (sensors.read)",
     "Probe Grove",
+    "Speak typed",
 ];
 
 const MAX_URL_INPUT_LEN: usize = 128;
@@ -385,16 +400,29 @@ impl AppState {
                 other => other,
             }
         } else {
-            raw_ev
+            match raw_ev {
+                UiEvent::SpacePress | UiEvent::SpaceRepeat => UiEvent::Char(' '),
+                UiEvent::SpaceRelease => return UiAction::None,
+                other => other,
+            }
         };
 
         if !matches!(self.modal, ConnectModal::None) {
             return self.handle_modal_event(ev);
         }
 
+        let voice_state = self
+            .status
+            .as_ref()
+            .map(|s| s.voice_state)
+            .unwrap_or(VoiceState::Idle);
+
         if self.screen == Screen::Messages && self.active_message_id.is_some() {
             return match ev {
                 UiEvent::Back => {
+                    if voice_state == VoiceState::Speaking {
+                        return UiAction::TtsStop;
+                    }
                     self.active_message_id = None;
                     self.detail_scroll = 0;
                     UiAction::None
@@ -415,7 +443,31 @@ impl AppState {
         }
 
         match ev {
-            UiEvent::Back => UiAction::Quit,
+            UiEvent::Back => {
+                if self.screen == Screen::Messages && voice_state == VoiceState::Recording {
+                    UiAction::PttCancel
+                } else if voice_state == VoiceState::Speaking {
+                    UiAction::TtsStop
+                } else {
+                    UiAction::Quit
+                }
+            }
+            UiEvent::SpacePress if self.screen == Screen::Messages => {
+                if voice_state == VoiceState::Recording {
+                    UiAction::PttStop
+                } else {
+                    UiAction::PttStart
+                }
+            }
+            UiEvent::SpaceRepeat => UiAction::None,
+            UiEvent::SpaceRelease if self.screen == Screen::Messages => {
+                if voice_state == VoiceState::Recording {
+                    UiAction::PttStop
+                } else {
+                    UiAction::None
+                }
+            }
+            UiEvent::SpacePress | UiEvent::SpaceRelease => UiAction::None,
             UiEvent::TabNext => {
                 self.screen = self.screen.next();
                 self.toast = None;
@@ -638,6 +690,11 @@ impl AppState {
                     .as_ref()
                     .map(|s| s.sensors_enabled)
                     .unwrap_or(false);
+                let current_tts_typed = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.tts_for_typed_prompts)
+                    .unwrap_or(false);
                 match self.caps_index {
                     0 => UiAction::SetCapability {
                         capability: Capability::Telemetry,
@@ -708,6 +765,9 @@ impl AppState {
                         self.set_toast("Probing Grove I2C...");
                         UiAction::ProbeGrove
                     }
+                    12 => UiAction::SetTtsForTypedPrompts {
+                        enabled: !current_tts_typed,
+                    },
                     _ => UiAction::None,
                 }
             }
@@ -1261,6 +1321,14 @@ mod tests {
         assert_eq!(app.caps_scroll, 8);
         assert_eq!(app.handle_event(UiEvent::Select), UiAction::ProbeGrove);
 
+        app.handle_event(UiEvent::Char('x'));
+        assert_eq!(app.caps_index, 12);
+        assert_eq!(app.caps_scroll, 9);
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SetTtsForTypedPrompts { enabled: true }
+        );
+
         // Wrap back to top: caps_index == 0, caps_scroll == 0
         app.handle_event(UiEvent::Char('x'));
         assert_eq!(app.caps_index, 0);
@@ -1496,5 +1564,49 @@ mod tests {
         assert!(app.is_text_input_active());
         assert_eq!(app.handle_event(UiEvent::Back), UiAction::None);
         assert_eq!(app.modal, ConnectModal::None);
+    }
+
+    #[test]
+    fn messages_ptt_space_hold_release_and_esc_barge_in() {
+        let mut app = AppState::new();
+        app.screen = Screen::Messages;
+        app.apply_status(NodeStatus {
+            voice_state: VoiceState::Idle,
+            stt_configured: true,
+            ..NodeStatus::default()
+        });
+
+        // SpacePress starts PTT; SpaceRepeat is ignored; SpaceRelease stops when recording
+        assert_eq!(app.handle_event(UiEvent::SpacePress), UiAction::PttStart);
+        app.apply_status(NodeStatus {
+            voice_state: VoiceState::Recording,
+            stt_configured: true,
+            ..NodeStatus::default()
+        });
+        assert_eq!(app.handle_event(UiEvent::SpaceRepeat), UiAction::None);
+        assert_eq!(app.handle_event(UiEvent::SpaceRelease), UiAction::PttStop);
+
+        // ESC while recording cancels PTT without quitting
+        assert_eq!(app.handle_event(UiEvent::Back), UiAction::PttCancel);
+
+        // ESC while speaking stops TTS without quitting
+        app.apply_status(NodeStatus {
+            voice_state: VoiceState::Speaking,
+            ..NodeStatus::default()
+        });
+        assert_eq!(app.handle_event(UiEvent::Back), UiAction::TtsStop);
+
+        // Inside PromptCompose modal, Space inserts a literal space character
+        app.apply_status(NodeStatus::default());
+        app.handle_event(UiEvent::Char('p'));
+        app.handle_event(UiEvent::Char('a'));
+        assert_eq!(app.handle_event(UiEvent::SpacePress), UiAction::None);
+        app.handle_event(UiEvent::Char('b'));
+        assert_eq!(
+            app.handle_event(UiEvent::Select),
+            UiAction::SendPrompt {
+                message: "a b".to_string()
+            }
+        );
     }
 }

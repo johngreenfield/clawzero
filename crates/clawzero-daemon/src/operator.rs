@@ -3,12 +3,15 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use clawzero_common::identity::{generate_uuid_v4, DeviceAuthPayloadV3, OPENCLAW_PROTOCOL_VERSION};
 use clawzero_common::ipc::{NotificationPriority, OperatorState};
 use clawzero_common::protocol::{
-    build_chat_send_frame, build_sessions_messages_subscribe_frame, ConnectAuth, ConnectClientInfo,
-    ConnectParams, GatewayFrame, RequestFrame, GATEWAY_CLIENT_ID_OPERATOR_LINUX,
-    GATEWAY_CLIENT_MODE_BACKEND, GATEWAY_OPERATOR_SCOPES, GATEWAY_ROLE_OPERATOR,
+    build_chat_send_frame, build_sessions_messages_subscribe_frame, build_tts_speak_frame,
+    ConnectAuth, ConnectClientInfo, ConnectParams, GatewayFrame, RequestFrame,
+    GATEWAY_CLIENT_ID_OPERATOR_LINUX, GATEWAY_CLIENT_MODE_BACKEND, GATEWAY_OPERATOR_SCOPES,
+    GATEWAY_ROLE_OPERATOR,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -20,7 +23,8 @@ use crate::gateway::{
     build_tls_connector, next_frame_id, wait_for_challenge, wait_for_connect_response,
     ChatEventOutcome, ChatStreamTracker, ConnectResponseError, GatewayLoopConfig,
 };
-use crate::DaemonState;
+use crate::voice::{should_speak_reply, PromptOrigin};
+use crate::{spawn_tts_playback, DaemonState};
 
 const DEFAULT_TICK_INTERVAL_MS: u64 = 30_000;
 const MIN_TICK_INTERVAL_MS: u64 = 1_000;
@@ -36,7 +40,12 @@ pub enum OperatorCommand {
     SendPrompt {
         session_key: String,
         message: String,
+        origin: PromptOrigin,
         ack_tx: oneshot::Sender<Result<u64, String>>,
+    },
+    SpeakTts {
+        text: String,
+        resp_tx: oneshot::Sender<Result<Vec<u8>, String>>,
     },
 }
 
@@ -57,11 +66,17 @@ impl fmt::Debug for OperatorCommand {
             Self::SendPrompt {
                 session_key,
                 message,
+                origin,
                 ..
             } => f
                 .debug_struct("SendPrompt")
                 .field("session_key", session_key)
                 .field("message_len", &message.len())
+                .field("origin", origin)
+                .finish(),
+            Self::SpeakTts { text, .. } => f
+                .debug_struct("SpeakTts")
+                .field("text_len", &text.len())
                 .finish(),
         }
     }
@@ -143,6 +158,9 @@ pub async fn run_operator_loop(
                         }
                         Some(OperatorCommand::SendPrompt { ack_tx, .. }) => {
                             let _ = ack_tx.send(Err("Operator companion disconnected".to_string()));
+                        }
+                        Some(OperatorCommand::SpeakTts { resp_tx, .. }) => {
+                            let _ = resp_tx.send(Err("Operator companion disconnected".to_string()));
                         }
                         None => break,
                     }
@@ -253,6 +271,9 @@ pub async fn run_operator_loop(
                             "Operator companion disconnected".to_string()
                         };
                         let _ = ack_tx.send(Err(msg));
+                    }
+                    Some(OperatorCommand::SpeakTts { resp_tx, .. }) => {
+                        let _ = resp_tx.send(Err("Operator companion disconnected".to_string()));
                     }
                     None => break,
                 }
@@ -464,8 +485,9 @@ async fn run_single_operator_session(
         }
     }
 
-    let mut pending_sends: HashMap<String, (String, oneshot::Sender<Result<u64, String>>)> =
-        HashMap::new();
+    type PendingSendEntry = (String, PromptOrigin, oneshot::Sender<Result<u64, String>>);
+    let mut pending_sends: HashMap<String, PendingSendEntry> = HashMap::new();
+    let mut pending_tts: HashMap<String, oneshot::Sender<Result<Vec<u8>, String>>> = HashMap::new();
     let mut chat_tracker = ChatStreamTracker::new();
 
     let tick_ms = hello
@@ -515,6 +537,7 @@ async fn run_single_operator_session(
                     Some(OperatorCommand::SendPrompt {
                         session_key,
                         message,
+                        origin,
                         ack_tx,
                     }) => {
                         let req_id = next_frame_id("chat-send");
@@ -529,10 +552,28 @@ async fn run_single_operator_session(
                                         "chat.send write failed: {err}"
                                     ));
                                 }
-                                pending_sends.insert(req_id, (message, ack_tx));
+                                pending_sends.insert(req_id, (message, origin, ack_tx));
                             }
                             Err(err) => {
                                 let _ = ack_tx.send(Err(format!("chat.send encode failed: {err}")));
+                            }
+                        }
+                    }
+                    Some(OperatorCommand::SpeakTts { text, resp_tx }) => {
+                        let req_id = next_frame_id("tts-speak");
+                        let req_frame = build_tts_speak_frame(&req_id, &text);
+                        match serde_json::to_string(&req_frame) {
+                            Ok(encoded) => {
+                                if let Err(err) = ws_tx.send(Message::Text(encoded.into())).await {
+                                    let _ = resp_tx.send(Err(format!("tts.speak write failed: {err}")));
+                                    return OperatorSessionExit::RetryableError(format!(
+                                        "tts.speak write failed: {err}"
+                                    ));
+                                }
+                                pending_tts.insert(req_id, resp_tx);
+                            }
+                            Err(err) => {
+                                let _ = resp_tx.send(Err(format!("tts.speak encode failed: {err}")));
                             }
                         }
                     }
@@ -562,11 +603,14 @@ async fn run_single_operator_session(
                         last_activity = Instant::now();
                         match serde_json::from_str::<GatewayFrame>(&text) {
                             Ok(GatewayFrame::Res(res)) => {
-                                if let Some((prompt_body, ack_tx)) = pending_sends.remove(&res.id) {
+                                if let Some((prompt_body, origin, ack_tx)) =
+                                    pending_sends.remove(&res.id)
+                                {
                                     if res.ok {
                                         let entry_id = {
                                             let mut guard = state.lock().await;
                                             let entry = guard.push_outgoing_message(prompt_body);
+                                            guard.set_pending_prompt_origin(Some(origin));
                                             guard.set_awaiting_reply(true);
                                             entry.id
                                         };
@@ -579,6 +623,7 @@ async fn run_single_operator_session(
                                             .unwrap_or_else(|| "chat.send rejected by Gateway".to_string());
                                         {
                                             let mut guard = state.lock().await;
+                                            guard.set_pending_prompt_origin(None);
                                             guard.set_awaiting_reply(false);
                                             guard.push_chat_reply(
                                                 "OpenClaw",
@@ -587,6 +632,40 @@ async fn run_single_operator_session(
                                             );
                                         }
                                         let _ = ack_tx.send(Err(err_msg));
+                                    }
+                                } else if let Some(resp_tx) = pending_tts.remove(&res.id) {
+                                    if res.ok {
+                                        let b64 = res
+                                            .payload
+                                            .as_ref()
+                                            .and_then(|p| p.get("audioBase64"))
+                                            .and_then(|v| v.as_str());
+                                        match b64 {
+                                            Some(encoded) => match STANDARD.decode(encoded) {
+                                                Ok(wav_bytes) => {
+                                                    let _ = resp_tx.send(Ok(wav_bytes));
+                                                }
+                                                Err(_) => {
+                                                    let _ = resp_tx.send(Err(
+                                                        "tts.speak returned invalid base64 audio"
+                                                            .to_string(),
+                                                    ));
+                                                }
+                                            },
+                                            None => {
+                                                let _ = resp_tx.send(Err(
+                                                    "tts.speak response missing audioBase64"
+                                                        .to_string(),
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        let err_msg = res
+                                            .error
+                                            .as_ref()
+                                            .map(|e| e.message.clone())
+                                            .unwrap_or_else(|| "tts.speak failed".to_string());
+                                        let _ = resp_tx.send(Err(err_msg));
                                     }
                                 }
                             }
@@ -597,18 +676,48 @@ async fn run_single_operator_session(
                                         &payload,
                                         ev.seq,
                                     ) {
-                                        let mut guard = state.lock().await;
                                         match outcome {
                                             ChatEventOutcome::Final { text, .. } => {
-                                                guard.push_chat_reply(
-                                                    "OpenClaw",
-                                                    text,
-                                                    NotificationPriority::Active,
-                                                );
-                                                guard.set_awaiting_reply(false);
+                                                let should_speak = {
+                                                    let mut guard = state.lock().await;
+                                                    let origin = guard
+                                                        .take_pending_prompt_origin()
+                                                        .unwrap_or(PromptOrigin::Typed);
+                                                    let speak = should_speak_reply(
+                                                        origin,
+                                                        guard.config().voice.tts_for_typed_prompts,
+                                                        guard.config().audio_speaker_enabled,
+                                                    );
+                                                    if speak {
+                                                        // Skip duplicate notification chime while TTS plays;
+                                                        // spawn_tts_playback falls back to chime on TTS error.
+                                                        guard.push_chat_reply_silent(
+                                                            "OpenClaw",
+                                                            text.clone(),
+                                                            NotificationPriority::Active,
+                                                        );
+                                                    } else {
+                                                        guard.push_chat_reply(
+                                                            "OpenClaw",
+                                                            text.clone(),
+                                                            NotificationPriority::Active,
+                                                        );
+                                                    }
+                                                    guard.set_awaiting_reply(false);
+                                                    speak
+                                                };
+                                                if should_speak {
+                                                    spawn_tts_playback(
+                                                        Arc::clone(&state),
+                                                        text,
+                                                        true,
+                                                    );
+                                                }
                                             }
                                             ChatEventOutcome::Error { message }
                                             | ChatEventOutcome::Aborted { message } => {
+                                                let mut guard = state.lock().await;
+                                                guard.set_pending_prompt_origin(None);
                                                 guard.push_chat_reply(
                                                     "OpenClaw",
                                                     message,

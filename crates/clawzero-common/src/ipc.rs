@@ -198,6 +198,17 @@ pub enum OperatorState {
     Connected,
 }
 
+/// Current voice interaction state for Push-to-Talk (PTT) and spoken replies (TTS).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    #[default]
+    Idle,
+    Recording,
+    Transcribing,
+    Speaking,
+}
+
 /// Snapshot of daemon and device state displayed by `clawzero-ui`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -257,6 +268,16 @@ pub struct NodeStatus {
     pub operator_state: OperatorState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operator_error: Option<String>,
+    #[serde(default)]
+    pub voice_state: VoiceState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_error: Option<String>,
+    #[serde(default)]
+    pub ptt_elapsed_ms: u32,
+    #[serde(default)]
+    pub stt_configured: bool,
+    #[serde(default)]
+    pub tts_for_typed_prompts: bool,
 }
 
 impl Default for NodeStatus {
@@ -293,6 +314,11 @@ impl Default for NodeStatus {
             awaiting_reply: false,
             operator_state: OperatorState::Disconnected,
             operator_error: None,
+            voice_state: VoiceState::Idle,
+            voice_error: None,
+            ptt_elapsed_ms: 0,
+            stt_configured: false,
+            tts_for_typed_prompts: false,
         }
     }
 }
@@ -381,6 +407,16 @@ pub enum IpcRequest {
     SendPrompt {
         message: String,
     },
+    PttStart,
+    PttStop,
+    PttCancel,
+    TtsStop,
+    SetTtsForTypedPrompts {
+        enabled: bool,
+    },
+    SpeakText {
+        text: String,
+    },
 }
 
 impl std::fmt::Debug for IpcRequest {
@@ -463,6 +499,18 @@ impl std::fmt::Debug for IpcRequest {
             Self::SendPrompt { message } => f
                 .debug_struct("SendPrompt")
                 .field("message_len", &message.len())
+                .finish(),
+            Self::PttStart => write!(f, "PttStart"),
+            Self::PttStop => write!(f, "PttStop"),
+            Self::PttCancel => write!(f, "PttCancel"),
+            Self::TtsStop => write!(f, "TtsStop"),
+            Self::SetTtsForTypedPrompts { enabled } => f
+                .debug_struct("SetTtsForTypedPrompts")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SpeakText { text } => f
+                .debug_struct("SpeakText")
+                .field("text_len", &text.len())
                 .finish(),
         }
     }

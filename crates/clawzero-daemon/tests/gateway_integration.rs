@@ -1248,3 +1248,197 @@ async fn two_way_chat_subscribe_send_prompt_and_receive_reply() {
     let _ = gw_task.await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn operator_tts_speak_rpc_and_ptt_short_tap_and_cancel_guards() {
+    let dir = temp_dir("gw-tts-ptt");
+    let config_path = dir.join("config.json");
+    let credentials_path = dir.join("credentials.json");
+    let ipc_endpoint_cfg = ipc_endpoint(&dir);
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gateway");
+    let gw_addr = gw_listener.local_addr().expect("gateway addr");
+    let gw_url = format!("ws://{gw_addr}");
+
+    let mut creds = CredentialStore::load_or_create(&credentials_path).expect("create creds");
+    creds.gateway_url = Some(gw_url.clone());
+    creds.operator_device_token = Some("op-tts-token".to_string());
+    creds.save_atomic(&credentials_path).expect("save creds");
+
+    // Seed config with mic + speaker enabled and an STT URL (which must NOT be called on short tap or cancel)
+    let mut cfg = clawzero_common::config::ClawZeroConfig {
+        gateway_url: Some(gw_url.clone()),
+        audio_mic_enabled: true,
+        audio_speaker_enabled: true,
+        ..clawzero_common::config::ClawZeroConfig::default()
+    };
+    cfg.voice.stt_url = Some("http://127.0.0.1:9/v1/audio/transcriptions".to_string());
+    cfg.save_atomic(&config_path).expect("save config");
+
+    let observed_tts_speak = Arc::new(AtomicBool::new(false));
+    let (gw_shutdown_tx, mut gw_shutdown_rx) = watch::channel(false);
+
+    let gw_tts = Arc::clone(&observed_tts_speak);
+    let gw_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = gw_shutdown_rx.changed() => break,
+                accepted = gw_listener.accept() => {
+                    let Ok((stream, _)) = accepted else { break };
+                    let tts_ref = Arc::clone(&gw_tts);
+                    tokio::spawn(async move {
+                        let Ok(ws) = accept_async(stream).await else { return };
+                        let (mut tx, mut rx) = ws.split();
+
+                        let challenge = GatewayFrame::Event(EventFrame {
+                            event: "connect.challenge".to_string(),
+                            payload: Some(json!({ "nonce": "tts-n1", "ts": 1_737_264_000_000u64 })),
+                            seq: Some(0),
+                        });
+                        let _ = tx.send(Message::Text(serde_json::to_string(&challenge).unwrap().into())).await;
+
+                        let Some(Ok(Message::Text(raw_connect))) = rx.next().await else { return };
+                        let Ok(GatewayFrame::Req(RequestFrame { id, .. })) =
+                            serde_json::from_str::<GatewayFrame>(&raw_connect)
+                        else {
+                            return;
+                        };
+                        let hello = GatewayFrame::Res(ResponseFrame {
+                            id,
+                            ok: true,
+                            payload: Some(json!({
+                                "type": "hello-ok",
+                                "protocol": 4,
+                                "policy": { "tickIntervalMs": 30000 }
+                            })),
+                            error: None,
+                        });
+                        let _ = tx.send(Message::Text(serde_json::to_string(&hello).unwrap().into())).await;
+
+                        while let Some(Ok(Message::Text(msg))) = rx.next().await {
+                            if let Ok(GatewayFrame::Req(RequestFrame { id, method, params })) =
+                                serde_json::from_str::<GatewayFrame>(&msg)
+                            {
+                                if method == "sessions.messages.subscribe" {
+                                    let ack = GatewayFrame::Res(ResponseFrame {
+                                        id,
+                                        ok: true,
+                                        payload: Some(json!({ "ok": true })),
+                                        error: None,
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&ack).unwrap().into())).await;
+                                } else if method == "tts.speak" {
+                                    let p = params.unwrap_or_default();
+                                    assert_eq!(p.get("text").and_then(|v| v.as_str()), Some("Hello Cardputer Zero"));
+                                    tts_ref.store(true, Ordering::SeqCst);
+                                    let wav = clawzero_daemon::audio::build_wav_pcm16_mono(&vec![0u8; 3_200], 16_000);
+                                    let b64 = STANDARD.encode(&wav);
+                                    let res = GatewayFrame::Res(ResponseFrame {
+                                        id,
+                                        ok: true,
+                                        payload: Some(json!({
+                                            "audioBase64": b64,
+                                            "provider": "mock-kokoro",
+                                            "outputFormat": "wav",
+                                            "mimeType": "audio/wav",
+                                            "fileExtension": ".wav"
+                                        })),
+                                        error: None,
+                                    });
+                                    let _ = tx.send(Message::Text(serde_json::to_string(&res).unwrap().into())).await;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // Enable mock audio so ALSA subprocesses are bypassed cleanly on CI VMs
+    std::env::set_var(clawzero_daemon::audio::AUDIO_MOCK_ENV, "1");
+
+    let (op_cmd_tx, op_cmd_rx) = mpsc::channel(16);
+    let state = Arc::new(Mutex::new(
+        DaemonState::load(config_path.clone(), credentials_path.clone())
+            .expect("load daemon state")
+            .with_operator_tx(op_cmd_tx),
+    ));
+    let ipc_server = IpcServer::bind(&ipc_endpoint_cfg, Arc::clone(&state))
+        .await
+        .expect("bind ipc");
+    let bound_ipc = ipc_server.bound_endpoint();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let fast_cfg = GatewayLoopConfig {
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(40),
+        pending_approval_backoff: Duration::from_millis(30),
+        handshake_timeout: Duration::from_secs(2),
+    };
+    let ipc_task = tokio::spawn({
+        let rx = shutdown_rx.clone();
+        async move { ipc_server.serve(rx).await }
+    });
+    let op_loop_task = tokio::spawn({
+        let st = Arc::clone(&state);
+        let rx = shutdown_rx.clone();
+        async move { run_operator_loop(st, op_cmd_rx, rx, fast_cfg).await }
+    });
+
+    let ipc_client = IpcClient::new(bound_ipc);
+    for _ in 0..60 {
+        let st = ipc_client.status().await.expect("status");
+        if st.operator_state == clawzero_common::ipc::OperatorState::Connected {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // 1. Verify tts.speak RPC end-to-end via SpeakText IPC
+    let speak_resp = ipc_client
+        .speak_text("Hello **Cardputer Zero**".to_string())
+        .await
+        .expect("speak_text IPC");
+    assert!(matches!(speak_resp, IpcResponse::Ok { .. }));
+    assert!(observed_tts_speak.load(Ordering::SeqCst));
+
+    // 2. Verify < 350 ms short tap discards cleanly with "Hold Space to talk" (no STT call)
+    let st_rec = ipc_client.ptt_start().await.expect("ptt_start");
+    assert_eq!(
+        st_rec.voice_state,
+        clawzero_common::ipc::VoiceState::Recording
+    );
+    let st_short = ipc_client.ptt_stop().await.expect("ptt_stop short tap");
+    assert_eq!(st_short.voice_state, clawzero_common::ipc::VoiceState::Idle);
+    assert_eq!(st_short.voice_error.as_deref(), Some("Hold Space to talk"));
+
+    // 3. Verify PttCancel discards cleanly without calling STT
+    let st_rec2 = ipc_client.ptt_start().await.expect("ptt_start 2");
+    assert_eq!(
+        st_rec2.voice_state,
+        clawzero_common::ipc::VoiceState::Recording
+    );
+    let st_cancelled = ipc_client.ptt_cancel().await.expect("ptt_cancel");
+    assert_eq!(
+        st_cancelled.voice_state,
+        clawzero_common::ipc::VoiceState::Idle
+    );
+    assert!(st_cancelled.voice_error.is_none());
+
+    // 4. Verify SetTtsForTypedPrompts persists
+    let st_tts = ipc_client
+        .set_tts_for_typed_prompts(true)
+        .await
+        .expect("set_tts_for_typed_prompts");
+    assert!(st_tts.tts_for_typed_prompts);
+
+    let _ = shutdown_tx.send(true);
+    let _ = gw_shutdown_tx.send(true);
+    let _ = ipc_task.await;
+    let _ = op_loop_task.await;
+    let _ = gw_task.await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

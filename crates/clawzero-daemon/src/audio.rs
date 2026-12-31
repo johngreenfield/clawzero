@@ -1,16 +1,24 @@
 use std::f64::consts::PI;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use clawzero_common::ipc::NotificationPriority;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 
 /// Maximum WAV buffer size (1 MiB) for both `audio.record` and `audio.play`.
 pub const MAX_AUDIO_WAV_BYTES: usize = 1024 * 1024;
+
+/// Maximum WAV buffer size (10 MiB) for spoken TTS playback.
+pub const MAX_TTS_WAV_BYTES: usize = 10 * 1024 * 1024;
+
+/// Minimum Push-to-Talk recording duration (shorter taps are discarded silently).
+pub const PTT_MIN_DURATION_MS: u64 = 350;
 
 /// Default capture duration in milliseconds for `audio.record`.
 pub const DEFAULT_RECORD_DURATION_MS: u64 = 3_000;
@@ -62,7 +70,9 @@ impl AudioEngine {
         params_json: Option<&str>,
     ) -> Result<AudioRecordPayload, AudioError> {
         let opts = parse_record_params(params_json)?;
-        let _guard = self.lock.lock().await;
+        let Ok(_guard) = self.lock.try_lock() else {
+            return Err(AudioError::Unavailable("Microphone busy".to_string()));
+        };
 
         let max_pcm_bytes = MAX_AUDIO_WAV_BYTES.saturating_sub(44) & !1;
         let requested_pcm_bytes =
@@ -149,6 +159,134 @@ impl AudioEngine {
         let pcm = synthesize_tone_pcm16(tone);
         play_raw_pcm_16k_mono(device, &pcm, Duration::from_secs(6)).await?;
         Ok(true)
+    }
+
+    /// Play a subtle, brief end-tick after PTT capture closes (non-blocking).
+    pub async fn try_play_end_tick_nonblocking(&self, device: &str) -> Result<bool, AudioError> {
+        let Ok(_guard) = self.lock.try_lock() else {
+            return Ok(false);
+        };
+        let mut pcm = Vec::new();
+        append_silence(&mut pcm, 120);
+        append_sine_segment(&mut pcm, 740.0, 65, 0.30);
+        append_silence(&mut pcm, 80);
+        play_raw_pcm_16k_mono(device, &pcm, Duration::from_secs(4)).await?;
+        Ok(true)
+    }
+
+    /// Start an interruptible Push-to-Talk microphone capture at 16 kHz 16-bit mono PCM.
+    ///
+    /// Shares the audio mutex with `audio.record` so concurrent mic access fails gracefully
+    /// with `"Microphone busy"`.
+    pub fn try_start_ptt(
+        &self,
+        device: &str,
+        max_secs: u32,
+    ) -> Result<PttCaptureHandle, AudioError> {
+        let guard = self
+            .lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| AudioError::Unavailable("Microphone busy".to_string()))?;
+
+        let max_secs = max_secs.clamp(5, 60);
+        let max_pcm_bytes = (max_secs as usize) * (DEFAULT_AUDIO_SAMPLE_RATE as usize) * 2;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let finished_flag = Arc::new(AtomicBool::new(false));
+        let started_at = Instant::now();
+
+        let task_stop = Arc::clone(&stop_flag);
+        let task_finished = Arc::clone(&finished_flag);
+        let dev = device.to_string();
+
+        let task = tokio::spawn(async move {
+            let res = capture_ptt_pcm_stream(&dev, max_secs, max_pcm_bytes, task_stop).await;
+            task_finished.store(true, Ordering::SeqCst);
+            res
+        });
+
+        Ok(PttCaptureHandle {
+            started_at,
+            stop_flag,
+            finished_flag,
+            task,
+            _guard: guard,
+        })
+    }
+
+    /// Play an arbitrary validated 16-bit PCM WAV buffer (16 kHz / 24 kHz / 44.1 kHz / 48 kHz,
+    /// mono or stereo, with any extra RIFF chunks skipped) with immediate barge-in cancellation.
+    pub async fn play_wav_interruptible(
+        &self,
+        device: &str,
+        wav: &[u8],
+        cancel: Arc<AtomicBool>,
+    ) -> Result<u64, AudioError> {
+        let parsed = parse_wav_pcm16(wav, MAX_TTS_WAV_BYTES)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let _guard = self.lock.lock().await;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let pcm = &wav[parsed.pcm_offset..parsed.pcm_offset + parsed.pcm_len];
+        play_pcm_interruptible(device, pcm, parsed.sample_rate, parsed.channels, cancel).await?;
+        Ok(parsed.duration_ms)
+    }
+}
+
+/// Active Push-to-Talk microphone capture handle holding the ALSA lock until stopped or cancelled.
+pub struct PttCaptureHandle {
+    started_at: Instant,
+    stop_flag: Arc<AtomicBool>,
+    finished_flag: Arc<AtomicBool>,
+    task: JoinHandle<Result<Vec<u8>, AudioError>>,
+    _guard: OwnedMutexGuard<()>,
+}
+
+impl fmt::Debug for PttCaptureHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PttCaptureHandle")
+            .field("elapsed_ms", &self.elapsed_ms())
+            .field("finished", &self.is_finished())
+            .finish()
+    }
+}
+
+impl PttCaptureHandle {
+    /// Elapsed recording duration in milliseconds.
+    pub fn elapsed_ms(&self) -> u32 {
+        self.started_at
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32
+    }
+
+    /// Returns `true` if capture already terminated (e.g., hit `ptt_max_secs`).
+    pub fn is_finished(&self) -> bool {
+        self.finished_flag.load(Ordering::SeqCst)
+    }
+
+    /// Stop capture, close the mic, and return `(wav_bytes, elapsed_ms)`.
+    pub async fn stop(self) -> Result<(Vec<u8>, u64), AudioError> {
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let pcm = self
+            .task
+            .await
+            .map_err(|e| AudioError::Unavailable(format!("PTT capture task failed: {e}")))??;
+        drop(self._guard);
+        let aligned_len = pcm.len() & !1;
+        let wav = build_wav_pcm16_mono(&pcm[..aligned_len], DEFAULT_AUDIO_SAMPLE_RATE);
+        Ok((wav, elapsed_ms))
+    }
+
+    /// Cancel capture immediately and discard recorded audio.
+    pub async fn cancel(self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.task.await;
+        drop(self._guard);
     }
 }
 
@@ -428,13 +566,26 @@ pub fn build_wav_pcm16_mono(pcm_bytes: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// Validate a RIFF/WAVE byte buffer (max 1 MiB) and return its approximate duration in milliseconds.
-pub fn validate_wav_bytes(bytes: &[u8]) -> Result<u64, AudioError> {
-    if bytes.len() > MAX_AUDIO_WAV_BYTES {
+/// Parsed 16-bit PCM RIFF/WAVE header metadata and data slice bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedWav {
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub duration_ms: u64,
+    pub pcm_offset: usize,
+    pub pcm_len: usize,
+}
+
+/// Parse a RIFF/WAVE 16-bit PCM buffer, skipping auxiliary chunks (`LIST`, `JUNK`, `FACT`, etc.).
+///
+/// Rejects non-WAV payloads and non-PCM audio formats (`audioFormat != 1`) cleanly.
+pub fn parse_wav_pcm16(bytes: &[u8], max_bytes: usize) -> Result<ParsedWav, AudioError> {
+    if bytes.len() > max_bytes {
         return Err(AudioError::PayloadTooLarge(format!(
             "WAV payload ({} bytes) exceeds {} byte limit",
             bytes.len(),
-            MAX_AUDIO_WAV_BYTES
+            max_bytes
         )));
     }
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
@@ -444,8 +595,8 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<u64, AudioError> {
     }
 
     let mut offset = 12usize;
-    let mut byte_rate: Option<u32> = None;
-    let mut data_size: Option<u32> = None;
+    let mut fmt_info: Option<(u32, u16, u16, u32)> = None;
+    let mut data_bounds: Option<(usize, usize)> = None;
 
     while offset + 8 <= bytes.len() {
         let chunk_id = &bytes[offset..offset + 4];
@@ -479,16 +630,27 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<u64, AudioError> {
                 bytes[chunk_data_start + 10],
                 bytes[chunk_data_start + 11],
             ]);
-            if audio_format == 0 || channels == 0 || sample_rate == 0 || br == 0 {
+            let bits_per_sample =
+                u16::from_le_bytes([bytes[chunk_data_start + 14], bytes[chunk_data_start + 15]]);
+            if audio_format != 1 {
+                return Err(AudioError::InvalidParams(format!(
+                    "unsupported WAV audioFormat {audio_format}; only uncompressed PCM (1) is supported"
+                )));
+            }
+            if channels == 0 || channels > 2 || sample_rate == 0 || br == 0 || bits_per_sample != 16
+            {
                 return Err(AudioError::InvalidParams(
-                    "invalid WAV fmt parameters".to_string(),
+                    "invalid WAV fmt parameters (expected 16-bit mono/stereo PCM)".to_string(),
                 ));
             }
-            byte_rate = Some(br);
+            fmt_info = Some((sample_rate, channels, bits_per_sample, br));
         } else if chunk_id == b"data" {
-            let available = bytes.len().saturating_sub(chunk_data_start) as u32;
-            data_size = Some(chunk_size.min(available));
-            break;
+            let available = bytes.len().saturating_sub(chunk_data_start);
+            let len = (chunk_size as usize).min(available);
+            data_bounds = Some((chunk_data_start, len));
+            if fmt_info.is_some() {
+                break;
+            }
         }
 
         // RIFF chunks are word-aligned (padded to even size).
@@ -499,15 +661,27 @@ pub fn validate_wav_bytes(bytes: &[u8]) -> Result<u64, AudioError> {
         };
     }
 
-    let br = byte_rate.ok_or_else(|| {
+    let (sample_rate, channels, bits_per_sample, br) = fmt_info.ok_or_else(|| {
         AudioError::InvalidParams("invalid WAV file: missing fmt chunk".to_string())
     })?;
-    let ds = data_size.ok_or_else(|| {
+    let (pcm_offset, pcm_len) = data_bounds.ok_or_else(|| {
         AudioError::InvalidParams("invalid WAV file: missing data chunk".to_string())
     })?;
 
-    let duration_ms = (u64::from(ds) * 1000) / u64::from(br);
-    Ok(duration_ms)
+    let duration_ms = (pcm_len as u64 * 1000) / u64::from(br);
+    Ok(ParsedWav {
+        sample_rate,
+        channels,
+        bits_per_sample,
+        duration_ms,
+        pcm_offset,
+        pcm_len,
+    })
+}
+
+/// Validate a RIFF/WAVE byte buffer (max 1 MiB) and return its approximate duration in milliseconds.
+pub fn validate_wav_bytes(bytes: &[u8]) -> Result<u64, AudioError> {
+    parse_wav_pcm16(bytes, MAX_AUDIO_WAV_BYTES).map(|w| w.duration_ms)
 }
 
 /// Synthesize a pure-Rust 16 kHz S16_LE mono PCM tone with ES8389 wake-up padding
@@ -796,6 +970,229 @@ async fn pipe_to_aplay(
     })?
 }
 
+#[cfg(target_os = "linux")]
+async fn capture_ptt_pcm_stream(
+    device: &str,
+    max_secs: u32,
+    max_pcm_bytes: usize,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<Vec<u8>, AudioError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    if is_audio_mock() {
+        return capture_ptt_mock_stream(max_secs, max_pcm_bytes, stop_flag).await;
+    }
+
+    let secs_str = max_secs.to_string();
+    let mut child = Command::new("arecord")
+        .args([
+            "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-d",
+            &secs_str,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| AudioError::Unavailable(format!("failed to execute arecord: {e}")))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| AudioError::Unavailable("arecord stdout unavailable".to_string()))?;
+
+    let mut pcm = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 1024]; // ~32 ms at 16 kHz S16_LE mono
+    let deadline = Instant::now() + Duration::from_secs(u64::from(max_secs));
+
+    loop {
+        if stop_flag.load(Ordering::Relaxed)
+            || pcm.len() >= max_pcm_bytes
+            || Instant::now() >= deadline
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            break;
+        }
+        match tokio::time::timeout(Duration::from_millis(30), stdout.read(&mut chunk)).await {
+            Ok(Ok(0)) => {
+                let _ = child.wait().await;
+                break;
+            }
+            Ok(Ok(n)) => {
+                let remaining = max_pcm_bytes.saturating_sub(pcm.len());
+                pcm.extend_from_slice(&chunk[..n.min(remaining)]);
+            }
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(AudioError::Unavailable(format!(
+                    "arecord read failed: {err}"
+                )));
+            }
+            Err(_) => {
+                // Poll stop_flag every 30 ms while waiting for next PCM chunk.
+            }
+        }
+    }
+
+    Ok(pcm)
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn capture_ptt_pcm_stream(
+    _device: &str,
+    max_secs: u32,
+    max_pcm_bytes: usize,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<Vec<u8>, AudioError> {
+    capture_ptt_mock_stream(max_secs, max_pcm_bytes, stop_flag).await
+}
+
+async fn capture_ptt_mock_stream(
+    max_secs: u32,
+    max_pcm_bytes: usize,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<Vec<u8>, AudioError> {
+    let mut pcm = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(u64::from(max_secs));
+    let chunk_bytes = ((DEFAULT_AUDIO_SAMPLE_RATE as usize * 2) / 50) & !1; // 20 ms
+    while !stop_flag.load(Ordering::Relaxed)
+        && pcm.len() < max_pcm_bytes
+        && Instant::now() < deadline
+    {
+        let remaining = max_pcm_bytes.saturating_sub(pcm.len());
+        pcm.resize(pcm.len() + chunk_bytes.min(remaining), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(pcm)
+}
+
+#[cfg(target_os = "linux")]
+async fn play_pcm_interruptible(
+    device: &str,
+    pcm: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), AudioError> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    use tokio::process::Command;
+
+    if is_audio_mock() {
+        return Ok(());
+    }
+
+    let rate_str = sample_rate.to_string();
+    let ch_str = channels.to_string();
+    let bytes_per_frame = usize::from(channels) * 2;
+    // Write in ~25 ms slices so barge-in stops playback within <= 50 ms.
+    let slice_bytes = (((sample_rate as usize * bytes_per_frame) / 40).max(bytes_per_frame)
+        / bytes_per_frame)
+        * bytes_per_frame;
+
+    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
+        let rate_str = rate_str.clone();
+        let ch_str = ch_str.clone();
+        let cancel = Arc::clone(&cancel);
+        async move {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let mut child = Command::new("aplay")
+                .args([
+                    "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate_str, "-c",
+                    &ch_str, "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| AudioError::Unavailable(format!("failed to execute aplay: {e}")))?;
+
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| AudioError::Unavailable("aplay stdin unavailable".to_string()))?;
+
+            for chunk in pcm.chunks(slice_bytes) {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(stdin);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Ok(());
+                }
+                if let Err(err) = stdin.write_all(chunk).await {
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Ok(());
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(AudioError::Unavailable(format!(
+                        "aplay write failed: {err}"
+                    )));
+                }
+            }
+            let _ = stdin.shutdown().await;
+            drop(stdin);
+
+            // Poll for completion every 25 ms so barge-in kills draining playback promptly.
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Ok(());
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !status.success() {
+                            let mut stderr_buf = Vec::new();
+                            if let Some(mut se) = child.stderr.take() {
+                                use tokio::io::AsyncReadExt;
+                                let _ = se.read_to_end(&mut stderr_buf).await;
+                            }
+                            let stderr = String::from_utf8_lossy(&stderr_buf);
+                            let detail = stderr
+                                .lines()
+                                .rev()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("non-zero exit status")
+                                .trim();
+                            return Err(AudioError::Unavailable(format!(
+                                "aplay failed ({status}): {detail}"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+                    Err(err) => {
+                        return Err(AudioError::Unavailable(format!("aplay wait failed: {err}")))
+                    }
+                }
+            }
+        }
+    })
+    .await
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn play_pcm_interruptible(
+    _device: &str,
+    _pcm: &[u8],
+    _sample_rate: u32,
+    _channels: u16,
+    _cancel: Arc<AtomicBool>,
+) -> Result<(), AudioError> {
+    let _ = is_audio_mock();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1007,5 +1404,61 @@ mod tests {
         let play_dbg = format!("{play:?}");
         assert!(!play_dbg.contains("SECRET_PLAY_DATA"));
         assert!(play_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn parses_16khz_and_24khz_wav_with_list_fact_chunks_and_rejects_mp3() {
+        // 1. Standard 44-byte 16 kHz mono WAV
+        let wav16 = build_wav_pcm16_mono(&vec![0u8; 32_000], 16_000);
+        let p16 = parse_wav_pcm16(&wav16, MAX_TTS_WAV_BYTES).expect("parse 16kHz WAV");
+        assert_eq!(p16.sample_rate, 16_000);
+        assert_eq!(p16.channels, 1);
+        assert_eq!(p16.duration_ms, 1000);
+        assert_eq!(p16.pcm_offset, 44);
+        assert_eq!(p16.pcm_len, 32_000);
+
+        // 2. 24 kHz WAV (Kokoro) containing extra LIST and FACT chunks before data
+        let pcm24 = vec![0u8; 24_000 * 2]; // 1 second at 24 kHz mono S16_LE
+        let mut wav24 = Vec::new();
+        wav24.extend_from_slice(b"RIFF");
+        wav24.extend_from_slice(&0u32.to_le_bytes()); // patched below
+        wav24.extend_from_slice(b"WAVE");
+        // fmt chunk (24 kHz, 1 ch, 16-bit PCM)
+        wav24.extend_from_slice(b"fmt ");
+        wav24.extend_from_slice(&16u32.to_le_bytes());
+        wav24.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav24.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav24.extend_from_slice(&24_000u32.to_le_bytes());
+        wav24.extend_from_slice(&48_000u32.to_le_bytes());
+        wav24.extend_from_slice(&2u16.to_le_bytes());
+        wav24.extend_from_slice(&16u16.to_le_bytes());
+        // LIST chunk (odd length 5 to test word-alignment padding!)
+        wav24.extend_from_slice(b"LIST");
+        wav24.extend_from_slice(&5u32.to_le_bytes());
+        wav24.extend_from_slice(b"INFO!");
+        wav24.push(0); // pad byte
+                       // fact chunk
+        wav24.extend_from_slice(b"fact");
+        wav24.extend_from_slice(&4u32.to_le_bytes());
+        wav24.extend_from_slice(&24_000u32.to_le_bytes());
+        // data chunk
+        wav24.extend_from_slice(b"data");
+        wav24.extend_from_slice(&(pcm24.len() as u32).to_le_bytes());
+        let expected_offset = wav24.len();
+        wav24.extend_from_slice(&pcm24);
+        let riff_len = (wav24.len() - 8) as u32;
+        wav24[4..8].copy_from_slice(&riff_len.to_le_bytes());
+
+        let p24 =
+            parse_wav_pcm16(&wav24, MAX_TTS_WAV_BYTES).expect("parse 24kHz WAV with LIST/fact");
+        assert_eq!(p24.sample_rate, 24_000);
+        assert_eq!(p24.channels, 1);
+        assert_eq!(p24.duration_ms, 1000);
+        assert_eq!(p24.pcm_offset, expected_offset);
+        assert_eq!(p24.pcm_len, pcm24.len());
+
+        // 3. Reject MP3 / non-WAV bytes cleanly
+        let mp3_header = b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00".repeat(5);
+        assert!(parse_wav_pcm16(&mp3_header, MAX_TTS_WAV_BYTES).is_err());
     }
 }

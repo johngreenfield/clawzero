@@ -379,6 +379,83 @@ impl IpcClient {
             ))),
         }
     }
+
+    /// Start Push-to-Talk microphone capture (`voice_state = recording`).
+    pub async fn ptt_start(&self) -> Result<NodeStatus, ClawZeroError> {
+        match self.request(&IpcRequest::PttStart).await? {
+            IpcResponse::Status(status) => Ok(*status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to ptt_start: {other:?}"
+            ))),
+        }
+    }
+
+    /// Stop Push-to-Talk capture and trigger transcription + prompt submission.
+    pub async fn ptt_stop(&self) -> Result<NodeStatus, ClawZeroError> {
+        match self.request(&IpcRequest::PttStop).await? {
+            IpcResponse::Status(status) => Ok(*status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to ptt_stop: {other:?}"
+            ))),
+        }
+    }
+
+    /// Cancel an active Push-to-Talk capture and discard recorded audio.
+    pub async fn ptt_cancel(&self) -> Result<NodeStatus, ClawZeroError> {
+        match self.request(&IpcRequest::PttCancel).await? {
+            IpcResponse::Status(status) => Ok(*status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to ptt_cancel: {other:?}"
+            ))),
+        }
+    }
+
+    /// Immediately stop active TTS playback (barge-in).
+    pub async fn tts_stop(&self) -> Result<NodeStatus, ClawZeroError> {
+        match self.request(&IpcRequest::TtsStop).await? {
+            IpcResponse::Status(status) => Ok(*status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to tts_stop: {other:?}"
+            ))),
+        }
+    }
+
+    /// Toggle whether replies to typed prompts are spoken aloud (`tts_for_typed_prompts`).
+    pub async fn set_tts_for_typed_prompts(
+        &self,
+        enabled: bool,
+    ) -> Result<NodeStatus, ClawZeroError> {
+        match self
+            .request(&IpcRequest::SetTtsForTypedPrompts { enabled })
+            .await?
+        {
+            IpcResponse::Status(status) => Ok(*status),
+            IpcResponse::Error { code, message } => {
+                Err(ClawZeroError::Ipc(format!("{code}: {message}")))
+            }
+            other => Err(ClawZeroError::Ipc(format!(
+                "unexpected response to set_tts_for_typed_prompts: {other:?}"
+            ))),
+        }
+    }
+
+    /// Synthesize and play `text` over the speaker (CLI testing helper).
+    pub async fn speak_text(&self, text: String) -> Result<IpcResponse, ClawZeroError> {
+        let client = self.clone().with_timeout(Duration::from_secs(40));
+        client.request(&IpcRequest::SpeakText { text }).await
+    }
 }
 
 async fn exchange_json_line<S>(stream: S, req: &IpcRequest) -> Result<IpcResponse, ClawZeroError>

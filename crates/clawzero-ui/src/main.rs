@@ -344,6 +344,110 @@ async fn main() {
                     }
                 }
             }
+            "--ptt-start" => match client.ptt_start().await {
+                Ok(status) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).unwrap_or_default()
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC ptt_start failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--ptt-stop" => match client.ptt_stop().await {
+                Ok(status) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).unwrap_or_default()
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC ptt_stop failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--ptt-cancel" => match client.ptt_cancel().await {
+                Ok(status) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).unwrap_or_default()
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC ptt_cancel failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--tts-stop" => match client.tts_stop().await {
+                Ok(status) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&status).unwrap_or_default()
+                    );
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("IPC tts_stop failed: {err}");
+                    std::process::exit(1);
+                }
+            },
+            "--set-tts-typed" => {
+                let Some(val_arg) = args.get(2) else {
+                    eprintln!("Usage: clawzero-ui --set-tts-typed <on|off>");
+                    std::process::exit(2);
+                };
+                let enabled = match val_arg.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    other => {
+                        eprintln!("Invalid state '{other}' (expected 'on' or 'off')");
+                        std::process::exit(2);
+                    }
+                };
+                match client.set_tts_for_typed_prompts(enabled).await {
+                    Ok(status) => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&status).unwrap_or_default()
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        eprintln!("IPC set_tts_for_typed_prompts failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--speak" => {
+                if args.len() < 3 {
+                    eprintln!("Usage: clawzero-ui --speak <TEXT>");
+                    std::process::exit(2);
+                }
+                let text = args[2..].join(" ");
+                match client.speak_text(text).await {
+                    Ok(IpcResponse::Ok { message }) => {
+                        println!("{}", message.unwrap_or_else(|| "spoken".to_string()));
+                        return;
+                    }
+                    Ok(IpcResponse::Error { code, message }) => {
+                        eprintln!("Speak error ({code}): {message}");
+                        std::process::exit(1);
+                    }
+                    Ok(other) => {
+                        eprintln!("Unexpected response: {other:?}");
+                        std::process::exit(1);
+                    }
+                    Err(err) => {
+                        eprintln!("IPC speak_text failed: {err}");
+                        std::process::exit(1);
+                    }
+                }
+            }
             "--disconnect" => {
                 let forget = args.iter().any(|a| a == "--forget");
                 match client.disconnect(forget).await {
@@ -367,7 +471,7 @@ async fn main() {
             }
             other => {
                 eprintln!(
-                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --read-sensors, --send, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
+                    "Unknown argument '{other}'. Supported flags: --ping, --status, --discover, --notifications, --clear-notifications, --probe-caps, --read-sensors, --send, --ptt-start, --ptt-stop, --ptt-cancel, --tts-stop, --set-tts-typed, --speak, --profiles, --switch-profile, --delete-profile, --pair, --set-capability, --set-camera-res, --set-camera-quality, --set-camera-rotation, --disconnect"
                 );
                 std::process::exit(2);
             }

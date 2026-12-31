@@ -173,6 +173,116 @@ pub fn derive_profile_name_from_url(gateway_url: &str) -> String {
     }
 }
 
+/// Default OpenAI-compatible STT model (Speaches / faster-whisper).
+pub const DEFAULT_STT_MODEL: &str = "Systran/faster-whisper-small";
+
+/// Default maximum Push-to-Talk recording duration in seconds.
+pub const DEFAULT_PTT_MAX_SECS: u32 = 30;
+
+/// Minimum allowed Push-to-Talk max duration in seconds.
+pub const MIN_PTT_MAX_SECS: u32 = 5;
+
+/// Maximum allowed Push-to-Talk max duration in seconds.
+pub const MAX_PTT_MAX_SECS: u32 = 60;
+
+fn default_stt_model() -> String {
+    DEFAULT_STT_MODEL.to_string()
+}
+
+fn default_stt_language() -> Option<String> {
+    Some("en".to_string())
+}
+
+fn default_ptt_max_secs() -> u32 {
+    DEFAULT_PTT_MAX_SECS
+}
+
+/// Push-to-Talk STT and spoken reply TTS configuration.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceConfig {
+    /// OpenAI-compatible `/v1/audio/transcriptions` URL (e.g., Speaches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_url: Option<String>,
+    /// Model name sent in the multipart STT form.
+    #[serde(default = "default_stt_model")]
+    pub stt_model: String,
+    /// Optional ISO-639-1 language hint sent in the multipart STT form.
+    #[serde(
+        default = "default_stt_language",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stt_language: Option<String>,
+    /// Optional Bearer API key for STT (and direct TTS override); redacted in `Debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_api_key: Option<String>,
+    /// Hard upper bound for a single PTT recording in seconds (clamped `5..=60`).
+    #[serde(default = "default_ptt_max_secs")]
+    pub ptt_max_secs: u32,
+    /// Speak replies to typed prompts aloud (replies to voice prompts are always spoken when speaker is on).
+    #[serde(default)]
+    pub tts_for_typed_prompts: bool,
+    /// Optional direct OpenAI-compatible `/v1/audio/speech` URL override.
+    /// When `None`, uses OpenClaw Gateway `tts.speak` over the companion `operator` WebSocket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_url: Option<String>,
+    /// Optional model name used only when `tts_url` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_model: Option<String>,
+    /// Optional voice name used only when `tts_url` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_voice: Option<String>,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            stt_url: None,
+            stt_model: default_stt_model(),
+            stt_language: default_stt_language(),
+            stt_api_key: None,
+            ptt_max_secs: DEFAULT_PTT_MAX_SECS,
+            tts_for_typed_prompts: false,
+            tts_url: None,
+            tts_model: None,
+            tts_voice: None,
+        }
+    }
+}
+
+impl VoiceConfig {
+    /// Return `ptt_max_secs` clamped safely to `5..=60`.
+    pub fn effective_ptt_max_secs(&self) -> u32 {
+        self.ptt_max_secs.clamp(MIN_PTT_MAX_SECS, MAX_PTT_MAX_SECS)
+    }
+
+    /// Return `true` when a non-empty `stt_url` is configured.
+    pub fn is_stt_configured(&self) -> bool {
+        self.stt_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+}
+
+impl fmt::Debug for VoiceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VoiceConfig")
+            .field("stt_url", &self.stt_url)
+            .field("stt_model", &self.stt_model)
+            .field("stt_language", &self.stt_language)
+            .field(
+                "stt_api_key",
+                &self.stt_api_key.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("ptt_max_secs", &self.ptt_max_secs)
+            .field("tts_for_typed_prompts", &self.tts_for_typed_prompts)
+            .field("tts_url", &self.tts_url)
+            .field("tts_model", &self.tts_model)
+            .field("tts_voice", &self.tts_voice)
+            .finish()
+    }
+}
+
 /// Persistent user configuration for ClawZero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClawZeroConfig {
@@ -217,6 +327,9 @@ pub struct ClawZeroConfig {
     /// Optional explicit OpenClaw chat session key override (defaults to `node-<device_id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_session_key: Option<String>,
+    /// Push-to-Talk STT and spoken reply TTS configuration.
+    #[serde(default)]
+    pub voice: VoiceConfig,
     /// Optional explicit hardware device path overrides.
     #[serde(default)]
     pub hardware: HardwareOverrides,
@@ -239,6 +352,7 @@ impl Default for ClawZeroConfig {
             location_enabled: false,
             sensors_enabled: false,
             chat_session_key: None,
+            voice: VoiceConfig::default(),
             hardware: HardwareOverrides::default(),
         }
     }
@@ -499,6 +613,7 @@ mod tests {
             location_enabled: true,
             sensors_enabled: true,
             chat_session_key: Some("custom-session".to_string()),
+            voice: VoiceConfig::default(),
             hardware: HardwareOverrides::default(),
         };
 
@@ -578,6 +693,7 @@ mod tests {
             location_enabled: true,
             sensors_enabled: false,
             chat_session_key: None,
+            voice: VoiceConfig::default(),
             hardware: HardwareOverrides::default(),
         };
 
@@ -637,5 +753,29 @@ mod tests {
             reloaded.profiles[0].operator_device_token.as_deref(),
             Some("operator-role-token-456")
         );
+    }
+
+    #[test]
+    fn voice_config_defaults_backwards_compat_and_redacts_api_key() {
+        let old_json = r#"{ "gateway_url": "wss://openclaw.example.com" }"#;
+        let parsed: ClawZeroConfig =
+            serde_json::from_str(old_json).expect("deserialize config without voice key");
+        assert!(!parsed.voice.tts_for_typed_prompts);
+        assert_eq!(parsed.voice.stt_model, DEFAULT_STT_MODEL);
+        assert_eq!(parsed.voice.stt_language.as_deref(), Some("en"));
+        assert_eq!(parsed.voice.ptt_max_secs, 30);
+        assert!(!parsed.voice.is_stt_configured());
+
+        let with_key = VoiceConfig {
+            stt_url: Some("https://speaches.example.com/v1/audio/transcriptions".to_string()),
+            stt_api_key: Some("super-secret-stt-key-123".to_string()),
+            ptt_max_secs: 120,
+            ..VoiceConfig::default()
+        };
+        assert_eq!(with_key.effective_ptt_max_secs(), 60);
+        assert!(with_key.is_stt_configured());
+        let dbg = format!("{with_key:?}");
+        assert!(!dbg.contains("super-secret-stt-key-123"));
+        assert!(dbg.contains("<REDACTED>"));
     }
 }

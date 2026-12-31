@@ -7,8 +7,10 @@ pub mod notifications;
 pub mod operator;
 pub mod sensors;
 pub mod telemetry;
+pub mod voice;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +22,7 @@ use clawzero_common::identity::{CredentialStore, DeviceGrant};
 use clawzero_common::ipc::{
     Capability, ConnectionState, ExpansionCapInfo, GatewayProfileSummary, GroveSensorInfo,
     IpcEndpoint, IpcRequest, IpcResponse, NodeStatus, NotificationDelivery, NotificationEntry,
-    NotificationPriority, OperatorState, MAX_IPC_LINE_BYTES,
+    NotificationPriority, OperatorState, VoiceState, MAX_IPC_LINE_BYTES,
 };
 use clawzero_common::ipc_client::read_bounded_line;
 use clawzero_common::transport::{
@@ -29,7 +31,9 @@ use clawzero_common::transport::{
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
-use crate::audio::{select_notification_chime, AudioEngine};
+use crate::audio::{
+    select_notification_chime, AudioEngine, BuiltInTone, PttCaptureHandle, PTT_MIN_DURATION_MS,
+};
 use crate::expansion::ExpansionManager;
 use crate::gateway::GatewayCommand;
 use crate::notifications::{
@@ -38,6 +42,10 @@ use crate::notifications::{
 };
 use crate::operator::OperatorCommand;
 use crate::sensors::{resolve_include_flags, SensorManager};
+use crate::voice::{
+    play_tts_wav_interruptible, sanitize_text_for_tts, synthesize_direct_wav, transcribe_wav,
+    PromptOrigin, VOICE_HTTP_TIMEOUT,
+};
 
 /// Shared runtime state owned by `clawzero-daemon`.
 #[derive(Debug)]
@@ -62,6 +70,11 @@ pub struct DaemonState {
     awaiting_reply_since: Option<Instant>,
     operator_state: OperatorState,
     operator_error: Option<String>,
+    voice_state: VoiceState,
+    voice_error: Option<String>,
+    ptt_capture: Option<PttCaptureHandle>,
+    tts_cancel: Option<Arc<AtomicBool>>,
+    pending_prompt_origin: Option<PromptOrigin>,
     gateway_tx: Option<mpsc::Sender<GatewayCommand>>,
     operator_tx: Option<mpsc::Sender<OperatorCommand>>,
 }
@@ -104,6 +117,11 @@ impl DaemonState {
             awaiting_reply_since: None,
             operator_state: OperatorState::Disconnected,
             operator_error: None,
+            voice_state: VoiceState::Idle,
+            voice_error: None,
+            ptt_capture: None,
+            tts_cancel: None,
+            pending_prompt_origin: None,
             gateway_tx: None,
             operator_tx: None,
         })
@@ -197,6 +215,35 @@ impl DaemonState {
             awaiting_reply: self.is_awaiting_reply(),
             operator_state: self.operator_state,
             operator_error: self.operator_error.clone(),
+            voice_state: self.voice_state,
+            voice_error: self.voice_error.clone(),
+            ptt_elapsed_ms: self
+                .ptt_capture
+                .as_ref()
+                .map(|h| h.elapsed_ms())
+                .unwrap_or(0),
+            stt_configured: self.config.voice.is_stt_configured(),
+            tts_for_typed_prompts: self.config.voice.tts_for_typed_prompts,
+        }
+    }
+
+    /// Record the origin (`Voice` vs `Typed`) of the prompt currently awaiting a reply.
+    pub fn set_pending_prompt_origin(&mut self, origin: Option<PromptOrigin>) {
+        self.pending_prompt_origin = origin;
+    }
+
+    /// Consume and return the origin of the prompt currently awaiting a reply.
+    pub fn take_pending_prompt_origin(&mut self) -> Option<PromptOrigin> {
+        self.pending_prompt_origin.take()
+    }
+
+    /// Immediately cancel any active TTS playback (barge-in).
+    pub fn cancel_active_tts(&mut self) {
+        if let Some(cancel) = self.tts_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        if self.voice_state == VoiceState::Speaking {
+            self.voice_state = VoiceState::Idle;
         }
     }
 
@@ -351,6 +398,34 @@ impl DaemonState {
         let entry = self
             .notifications
             .push_outgoing("You".to_string(), clean, ts);
+        if let Err(err) = self.notifications.save_atomic(&self.notifications_path) {
+            eprintln!(
+                "clawzero-daemon: failed to persist {}: {err}",
+                self.notifications_path.display()
+            );
+        }
+        entry
+    }
+
+    /// Store an incoming chat reply or error notice in `notifications.json` WITHOUT firing the chime hook
+    /// (used when TTS spoken playback is about to speak the reply directly).
+    pub fn push_chat_reply_silent(
+        &mut self,
+        title: impl Into<String>,
+        body: String,
+        priority: NotificationPriority,
+    ) -> NotificationEntry {
+        let ts = now_unix_secs();
+        let clean = sanitize_chat_text(&body, MAX_PROMPT_CHARS);
+        let entry = self.notifications.push(
+            SanitizedNotification {
+                title: title.into(),
+                body: clean,
+                priority,
+                delivery: NotificationDelivery::Auto,
+            },
+            ts,
+        );
         if let Err(err) = self.notifications.save_atomic(&self.notifications_path) {
             eprintln!(
                 "clawzero-daemon: failed to persist {}: {err}",
@@ -1046,6 +1121,7 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 .send(OperatorCommand::SendPrompt {
                     session_key: session_key.clone(),
                     message: trimmed.to_string(),
+                    origin: PromptOrigin::Typed,
                     ack_tx,
                 })
                 .await
@@ -1074,6 +1150,389 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
                 },
             }
         }
+        IpcRequest::PttStart => {
+            let mut guard = state.lock().await;
+            guard.cancel_active_tts();
+
+            if guard.ptt_capture.is_some() {
+                return IpcResponse::Status(Box::new(guard.status_snapshot()));
+            }
+            if !guard.config.audio_mic_enabled {
+                let msg = "Enable Mic in 3:Caps first".to_string();
+                guard.voice_error = Some(msg.clone());
+                return IpcResponse::Error {
+                    code: "mic_disabled".to_string(),
+                    message: msg,
+                };
+            }
+            if !guard.config.voice.is_stt_configured() {
+                let msg = "Configure voice.stt_url first".to_string();
+                guard.voice_error = Some(msg.clone());
+                return IpcResponse::Error {
+                    code: "stt_not_configured".to_string(),
+                    message: msg,
+                };
+            }
+            match guard.operator_state() {
+                OperatorState::Connected => {}
+                OperatorState::AwaitingApproval => {
+                    let msg = "Approve operator on GW".to_string();
+                    guard.voice_error = Some(msg.clone());
+                    return IpcResponse::Error {
+                        code: "operator_awaiting_approval".to_string(),
+                        message: msg,
+                    };
+                }
+                _ => {
+                    let msg = "Operator companion disconnected".to_string();
+                    guard.voice_error = Some(msg.clone());
+                    return IpcResponse::Error {
+                        code: "operator_disconnected".to_string(),
+                        message: msg,
+                    };
+                }
+            }
+
+            let device = guard.config.audio_device.clone();
+            let max_secs = guard.config.voice.effective_ptt_max_secs();
+            match guard.audio.try_start_ptt(&device, max_secs) {
+                Ok(handle) => {
+                    guard.ptt_capture = Some(handle);
+                    guard.voice_state = VoiceState::Recording;
+                    guard.voice_error = None;
+                    let snapshot = guard.status_snapshot();
+                    drop(guard);
+
+                    // Watchdog auto-stops recording and proceeds to transcription if max_secs elapses.
+                    let watchdog_state = Arc::clone(state);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(u64::from(max_secs))).await;
+                        let still_finished = watchdog_state
+                            .lock()
+                            .await
+                            .ptt_capture
+                            .as_ref()
+                            .is_some_and(|h| h.is_finished());
+                        if still_finished {
+                            finish_ptt_and_dispatch(watchdog_state).await;
+                        }
+                    });
+
+                    IpcResponse::Status(Box::new(snapshot))
+                }
+                Err(err) => {
+                    let msg = err.message().to_string();
+                    guard.voice_error = Some(msg.clone());
+                    IpcResponse::Error {
+                        code: err.code().to_string(),
+                        message: msg,
+                    }
+                }
+            }
+        }
+        IpcRequest::PttCancel => {
+            let handle = {
+                let mut guard = state.lock().await;
+                guard.voice_state = VoiceState::Idle;
+                guard.voice_error = None;
+                guard.ptt_capture.take()
+            };
+            if let Some(h) = handle {
+                h.cancel().await;
+            }
+            let guard = state.lock().await;
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
+        }
+        IpcRequest::PttStop => {
+            finish_ptt_and_dispatch(Arc::clone(state)).await;
+            let guard = state.lock().await;
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
+        }
+        IpcRequest::TtsStop => {
+            let mut guard = state.lock().await;
+            guard.cancel_active_tts();
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
+        }
+        IpcRequest::SetTtsForTypedPrompts { enabled } => {
+            let mut guard = state.lock().await;
+            let prev = guard.config.voice.tts_for_typed_prompts;
+            guard.config.voice.tts_for_typed_prompts = enabled;
+            if let Err(err) = guard.config.save_atomic(&guard.config_path) {
+                guard.config.voice.tts_for_typed_prompts = prev;
+                return IpcResponse::Error {
+                    code: "config_save_failed".to_string(),
+                    message: err.to_string(),
+                };
+            }
+            IpcResponse::Status(Box::new(guard.status_snapshot()))
+        }
+        IpcRequest::SpeakText { text } => {
+            let clean = sanitize_text_for_tts(&text);
+            if clean.is_empty() {
+                return IpcResponse::Error {
+                    code: "invalid_text".to_string(),
+                    message: "text to speak cannot be empty".to_string(),
+                };
+            }
+            {
+                let guard = state.lock().await;
+                if !guard.config.audio_speaker_enabled {
+                    return IpcResponse::Error {
+                        code: "speaker_disabled".to_string(),
+                        message: "Speaker (audio.play) is disabled in 3:Caps".to_string(),
+                    };
+                }
+            }
+            match run_tts_synthesis_and_playback(Arc::clone(state), clean, false).await {
+                Ok(duration_ms) => IpcResponse::Ok {
+                    message: Some(format!("spoke {duration_ms} ms")),
+                },
+                Err(err) => IpcResponse::Error {
+                    code: "tts_failed".to_string(),
+                    message: err,
+                },
+            }
+        }
+    }
+}
+
+/// Finalize an active PTT recording: enforce the `< 350 ms` short-tap guard, optionally play a
+/// subtle end-tick, transcribe via STT asynchronously, and dispatch via `chat.send` (`PromptOrigin::Voice`).
+async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
+    let handle = {
+        let mut guard = state.lock().await;
+        guard.ptt_capture.take()
+    };
+    let Some(handle) = handle else {
+        return;
+    };
+
+    let (wav_bytes, elapsed_ms) = match handle.stop().await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let mut guard = state.lock().await;
+            guard.voice_state = VoiceState::Idle;
+            guard.voice_error = Some(err.message().to_string());
+            return;
+        }
+    };
+
+    if elapsed_ms < PTT_MIN_DURATION_MS {
+        let mut guard = state.lock().await;
+        guard.voice_state = VoiceState::Idle;
+        guard.voice_error = Some("Hold Space to talk".to_string());
+        return;
+    }
+
+    let (voice_cfg, audio_device, audio_engine, play_end_tick, op_tx, session_key) = {
+        let mut guard = state.lock().await;
+        guard.voice_state = VoiceState::Transcribing;
+        guard.voice_error = None;
+        let cfg = guard.config();
+        (
+            cfg.voice.clone(),
+            cfg.audio_device.clone(),
+            guard.audio_engine(),
+            cfg.audio_speaker_enabled && cfg.notify_chime_enabled,
+            guard.operator_tx(),
+            guard.effective_operator_session_key(),
+        )
+    };
+
+    tokio::spawn(async move {
+        if play_end_tick {
+            let _ = audio_engine
+                .try_play_end_tick_nonblocking(&audio_device)
+                .await;
+        }
+
+        let transcript = match transcribe_wav(&voice_cfg, &wav_bytes).await {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("clawzero-daemon: STT transcription failed: {err}");
+                let mut guard = state.lock().await;
+                guard.voice_state = VoiceState::Idle;
+                guard.voice_error = Some(truncate_voice_err(&err));
+                return;
+            }
+        };
+
+        let trimmed = transcript.trim();
+        if trimmed.is_empty() {
+            let mut guard = state.lock().await;
+            guard.voice_state = VoiceState::Idle;
+            guard.voice_error = Some("No speech detected".to_string());
+            return;
+        }
+
+        {
+            let mut guard = state.lock().await;
+            guard.voice_state = VoiceState::Idle;
+            guard.voice_error = None;
+        }
+
+        let Some(tx) = op_tx else {
+            let mut guard = state.lock().await;
+            guard.voice_error = Some("Operator companion disconnected".to_string());
+            return;
+        };
+
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(OperatorCommand::SendPrompt {
+                session_key,
+                message: trimmed.to_string(),
+                origin: PromptOrigin::Voice,
+                ack_tx,
+            })
+            .await
+            .is_err()
+        {
+            let mut guard = state.lock().await;
+            guard.voice_error = Some("Operator companion disconnected".to_string());
+            return;
+        }
+
+        match tokio::time::timeout(Duration::from_secs(10), ack_rx).await {
+            Ok(Ok(Ok(_))) => {}
+            Ok(Ok(Err(reason))) => {
+                let mut guard = state.lock().await;
+                guard.voice_error = Some(truncate_voice_err(&reason));
+            }
+            _ => {
+                let mut guard = state.lock().await;
+                guard.voice_error = Some("Failed sending voice prompt".to_string());
+            }
+        }
+    });
+}
+
+/// Spawn asynchronous TTS synthesis + interruptible playback so the operator WS loop never blocks.
+pub fn spawn_tts_playback(
+    state: Arc<Mutex<DaemonState>>,
+    raw_text: String,
+    fallback_chime_on_error: bool,
+) {
+    let clean = sanitize_text_for_tts(&raw_text);
+    if clean.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        let _ = run_tts_synthesis_and_playback(state, clean, fallback_chime_on_error).await;
+    });
+}
+
+async fn run_tts_synthesis_and_playback(
+    state: Arc<Mutex<DaemonState>>,
+    clean_text: String,
+    fallback_chime_on_error: bool,
+) -> Result<u64, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (voice_cfg, audio_device, audio_engine, op_tx, speaker_on, chime_on) = {
+        let mut guard = state.lock().await;
+        guard.cancel_active_tts();
+        guard.tts_cancel = Some(Arc::clone(&cancel));
+        guard.voice_state = VoiceState::Speaking;
+        guard.voice_error = None;
+        let cfg = guard.config();
+        (
+            cfg.voice.clone(),
+            cfg.audio_device.clone(),
+            guard.audio_engine(),
+            guard.operator_tx(),
+            cfg.audio_speaker_enabled,
+            cfg.notify_chime_enabled,
+        )
+    };
+
+    let synth_result: Result<Vec<u8>, String> = if voice_cfg
+        .tts_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        synthesize_direct_wav(&voice_cfg, &clean_text).await
+    } else if let Some(tx) = op_tx {
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+        if tx
+            .send(OperatorCommand::SpeakTts {
+                text: clean_text,
+                resp_tx,
+            })
+            .await
+            .is_err()
+        {
+            Err("Operator companion disconnected".to_string())
+        } else {
+            match tokio::time::timeout(VOICE_HTTP_TIMEOUT, resp_rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err("Operator closed before tts.speak replied".to_string()),
+                Err(_) => Err("tts.speak timed out".to_string()),
+            }
+        }
+    } else {
+        Err("Operator companion disconnected".to_string())
+    };
+
+    let play_result = match synth_result {
+        Ok(wav_bytes) => {
+            if cancel.load(Ordering::Relaxed) {
+                Ok(0)
+            } else {
+                play_tts_wav_interruptible(
+                    &audio_engine,
+                    &audio_device,
+                    &wav_bytes,
+                    Arc::clone(&cancel),
+                )
+                .await
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    {
+        let mut guard = state.lock().await;
+        if guard
+            .tts_cancel
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+        {
+            guard.tts_cancel = None;
+            if guard.voice_state == VoiceState::Speaking {
+                guard.voice_state = VoiceState::Idle;
+            }
+        }
+        if let Err(ref err) = play_result {
+            if !cancel.load(Ordering::Relaxed) {
+                eprintln!("clawzero-daemon: TTS playback failed: {err}");
+                guard.voice_error = Some(truncate_voice_err(err));
+            }
+        }
+    }
+
+    if play_result.is_err()
+        && !cancel.load(Ordering::Relaxed)
+        && fallback_chime_on_error
+        && speaker_on
+        && chime_on
+    {
+        let _ = audio_engine
+            .try_play_chime_nonblocking(&audio_device, BuiltInTone::Chime)
+            .await;
+    }
+
+    play_result
+}
+
+fn truncate_voice_err(msg: &str) -> String {
+    let trimmed = msg.trim();
+    if trimmed.chars().count() <= 48 {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(45).collect();
+        out.push_str("...");
+        out
     }
 }
 

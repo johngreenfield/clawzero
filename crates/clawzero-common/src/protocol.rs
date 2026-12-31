@@ -319,6 +319,15 @@ pub fn build_chat_send_frame(
     })
 }
 
+/// Build a `tts.speak` RPC frame over the companion operator socket (`{ "text": text }`).
+pub fn build_tts_speak_frame(id: impl Into<String>, text: &str) -> GatewayFrame {
+    GatewayFrame::Req(RequestFrame {
+        id: id.into(),
+        method: "tts.speak".to_string(),
+        params: Some(serde_json::json!({ "text": text })),
+    })
+}
+
 /// Outgoing `method: "node.invoke.result"` params (`NodeInvokeResultParamsSchema`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

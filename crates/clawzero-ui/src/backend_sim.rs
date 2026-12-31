@@ -253,6 +253,28 @@ pub async fn run_sim(client: IpcClient) {
                         Err(err) => app.set_toast(format!("Send failed: {err}")),
                     }
                 }
+                UiAction::PttStart => match action_client.ptt_start().await {
+                    Ok(status) => app.apply_status(status),
+                    Err(err) => app.set_toast(format!("{err}")),
+                },
+                UiAction::PttStop => match action_client.ptt_stop().await {
+                    Ok(status) => app.apply_status(status),
+                    Err(err) => app.set_toast(format!("{err}")),
+                },
+                UiAction::PttCancel => match action_client.ptt_cancel().await {
+                    Ok(status) => app.apply_status(status),
+                    Err(err) => app.set_toast(format!("{err}")),
+                },
+                UiAction::TtsStop => match action_client.tts_stop().await {
+                    Ok(status) => app.apply_status(status),
+                    Err(err) => app.set_toast(format!("{err}")),
+                },
+                UiAction::SetTtsForTypedPrompts { enabled } => {
+                    match action_client.set_tts_for_typed_prompts(enabled).await {
+                        Ok(status) => app.apply_status(status),
+                        Err(err) => app.set_toast(format!("Toggle failed: {err}")),
+                    }
+                }
                 UiAction::ProbeExpansion => {
                     let probe_client = action_client.clone();
                     let tx = status_tx.clone();
@@ -319,6 +341,7 @@ fn map_minifb_key(key: Key) -> Option<UiEvent> {
         Key::Enter | Key::NumPadEnter => Some(UiEvent::Select),
         Key::Backspace | Key::Delete => Some(UiEvent::Backspace),
         Key::Escape => Some(UiEvent::Back),
+        Key::Space => Some(UiEvent::SpacePress),
         _ => None,
     }
 }

@@ -354,6 +354,20 @@ pub async fn run_device(client: IpcClient) {
                                 shift_held = ev.value() != 0;
                                 continue;
                             }
+                            if key == Key::KEY_SPACE {
+                                let space_ev = match ev.value() {
+                                    1 => Some(UiEvent::SpacePress),
+                                    2 => Some(UiEvent::SpaceRepeat),
+                                    0 => Some(UiEvent::SpaceRelease),
+                                    _ => None,
+                                };
+                                if let Some(ui_ev) = space_ev {
+                                    if ev_tx.send(ui_ev).is_err() {
+                                        return;
+                                    }
+                                }
+                                continue;
+                            }
                             // 1 = press, 2 = repeat
                             if ev.value() == 1 || ev.value() == 2 {
                                 if let Some(ui_ev) = map_evdev_key(key, shift_held) {
@@ -380,16 +394,31 @@ pub async fn run_device(client: IpcClient) {
     let poll_client = client.clone().with_timeout(Duration::from_millis(500));
     let poll_status_tx = status_tx.clone();
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
         let mut last_unread: Option<usize> = None;
+        let mut last_voice_state: Option<clawzero_common::ipc::VoiceState> = None;
         loop {
-            ticker.tick().await;
+            let poll_delay = if matches!(
+                last_voice_state,
+                Some(
+                    clawzero_common::ipc::VoiceState::Recording
+                        | clawzero_common::ipc::VoiceState::Transcribing
+                )
+            ) {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(1)
+            };
+            tokio::time::sleep(poll_delay).await;
             let res = poll_client.status().await.map_err(|e| e.to_string());
             let should_fetch_notifs = match &res {
                 Ok(st) => {
-                    let changed = last_unread != Some(st.unread_notifications);
+                    let unread_changed = last_unread != Some(st.unread_notifications);
+                    let voice_finished = last_voice_state
+                        == Some(clawzero_common::ipc::VoiceState::Transcribing)
+                        && st.voice_state != clawzero_common::ipc::VoiceState::Transcribing;
                     last_unread = Some(st.unread_notifications);
-                    changed
+                    last_voice_state = Some(st.voice_state);
+                    unread_changed || voice_finished
                 }
                 Err(_) => false,
             };
@@ -583,6 +612,28 @@ pub async fn run_device(client: IpcClient) {
                                 }
                             }
                             Err(err) => app.set_toast(format!("Send failed: {err}")),
+                        }
+                    }
+                    UiAction::PttStart => match action_client.ptt_start().await {
+                        Ok(status) => app.apply_status(status),
+                        Err(err) => app.set_toast(format!("{err}")),
+                    },
+                    UiAction::PttStop => match action_client.ptt_stop().await {
+                        Ok(status) => app.apply_status(status),
+                        Err(err) => app.set_toast(format!("{err}")),
+                    },
+                    UiAction::PttCancel => match action_client.ptt_cancel().await {
+                        Ok(status) => app.apply_status(status),
+                        Err(err) => app.set_toast(format!("{err}")),
+                    },
+                    UiAction::TtsStop => match action_client.tts_stop().await {
+                        Ok(status) => app.apply_status(status),
+                        Err(err) => app.set_toast(format!("{err}")),
+                    },
+                    UiAction::SetTtsForTypedPrompts { enabled } => {
+                        match action_client.set_tts_for_typed_prompts(enabled).await {
+                            Ok(status) => app.apply_status(status),
+                            Err(err) => app.set_toast(format!("Toggle failed: {err}")),
                         }
                     }
                     UiAction::ProbeExpansion => {
