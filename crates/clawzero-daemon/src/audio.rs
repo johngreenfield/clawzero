@@ -1234,18 +1234,14 @@ async fn capture_raw_pcm(
                 let mut chunk = [0u8; 2048];
                 let deadline =
                     Instant::now() + Duration::from_millis(duration_ms.saturating_add(300));
-                let mut sigint_sent = false;
 
                 loop {
-                    if !sigint_sent
-                        && (stereo_buf.len() >= target_stereo_bytes || Instant::now() >= deadline)
-                    {
+                    if stereo_buf.len() >= target_stereo_bytes || Instant::now() >= deadline {
                         if let Some(pid) = child.id() {
                             unsafe {
                                 libc::kill(pid as libc::pid_t, libc::SIGINT);
                             }
                         }
-                        sigint_sent = true;
                         break;
                     }
                     match timeout(Duration::from_millis(30), stdout.read(&mut chunk)).await {
