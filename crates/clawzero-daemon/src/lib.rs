@@ -510,18 +510,19 @@ pub async fn run_notification_chime_loop(
             recv = notif_rx.recv() => {
                 match recv {
                     Ok(ev) => {
-                        let (speaker_on, chime_on, device, audio) = {
+                        let (speaker_on, chime_on, device, pw_dir, audio) = {
                             let guard = state.lock().await;
                             let cfg = guard.config();
                             (
                                 cfg.audio_speaker_enabled,
                                 cfg.notify_chime_enabled,
                                 cfg.audio_device.clone(),
+                                cfg.voice.pipewire_runtime_dir.clone(),
                                 guard.audio_engine(),
                             )
                         };
                         if let Some(tone) = select_notification_chime(speaker_on, chime_on, ev.priority) {
-                            if let Err(err) = audio.try_play_chime_nonblocking(&device, tone).await {
+                            if let Err(err) = audio.try_play_chime_nonblocking(&device, &pw_dir, tone).await {
                                 eprintln!(
                                     "clawzero-daemon: notification chime failed ({}): {}",
                                     err.code(),
@@ -1194,8 +1195,9 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
             }
 
             let device = guard.config.audio_device.clone();
+            let pw_dir = guard.config.voice.pipewire_runtime_dir.clone();
             let max_secs = guard.config.voice.effective_ptt_max_secs();
-            match guard.audio.try_start_ptt(&device, max_secs) {
+            match guard.audio.try_start_ptt(&device, &pw_dir, max_secs) {
                 Ok(handle) => {
                     guard.ptt_capture = Some(handle);
                     guard.voice_state = VoiceState::Recording;
@@ -1344,7 +1346,7 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
     tokio::spawn(async move {
         if play_end_tick {
             let _ = audio_engine
-                .try_play_end_tick_nonblocking(&audio_device)
+                .try_play_end_tick_nonblocking(&audio_device, &voice_cfg.pipewire_runtime_dir)
                 .await;
         }
 
@@ -1354,7 +1356,9 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
             Err(err) => {
                 let stt_ms = stt_started.elapsed().as_millis();
                 eprintln!(
-                    "ptt: raw_ms={elapsed_ms} trim_start={} trim_end={} rms_ref={:.1} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars=0",
+                    "ptt: backend={} ch={} raw_ms={elapsed_ms} trim_start={} trim_end={} rms_ref={:.1} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars=0",
+                    report.backend,
+                    report.channel,
                     report.trimmed_start_samples,
                     report.trimmed_end_samples,
                     report.rms_ref,
@@ -1372,7 +1376,9 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
         let stt_ms = stt_started.elapsed().as_millis();
         let trimmed = transcript.trim();
         eprintln!(
-            "ptt: raw_ms={elapsed_ms} trim_start={} trim_end={} rms_ref={:.1} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars={}",
+            "ptt: backend={} ch={} raw_ms={elapsed_ms} trim_start={} trim_end={} rms_ref={:.1} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars={}",
+            report.backend,
+            report.channel,
             report.trimmed_start_samples,
             report.trimmed_end_samples,
             report.rms_ref,
@@ -1506,6 +1512,7 @@ async fn run_tts_synthesis_and_playback(
                 play_tts_wav_interruptible(
                     &audio_engine,
                     &audio_device,
+                    &voice_cfg.pipewire_runtime_dir,
                     &wav_bytes,
                     lead_in_ms,
                     Arc::clone(&cancel),
@@ -1543,7 +1550,11 @@ async fn run_tts_synthesis_and_playback(
         && chime_on
     {
         let _ = audio_engine
-            .try_play_chime_nonblocking(&audio_device, BuiltInTone::Chime)
+            .try_play_chime_nonblocking(
+                &audio_device,
+                &voice_cfg.pipewire_runtime_dir,
+                BuiltInTone::Chime,
+            )
             .await;
     }
 

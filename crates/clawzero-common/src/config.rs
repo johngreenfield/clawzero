@@ -203,6 +203,9 @@ pub const DEFAULT_PTT_TRIM_END_MS: u32 = 120;
 /// Maximum configurable PTT tail trim in milliseconds.
 pub const MAX_PTT_TRIM_END_MS: u32 = 500;
 
+/// Default shared PipeWire runtime directory containing `pipewire-0`.
+pub const DEFAULT_PIPEWIRE_RUNTIME_DIR: &str = "/run/pipewire-shared";
+
 fn default_stt_model() -> String {
     DEFAULT_STT_MODEL.to_string()
 }
@@ -225,6 +228,10 @@ fn default_ptt_trim_start_ms() -> u32 {
 
 fn default_ptt_trim_end_ms() -> u32 {
     DEFAULT_PTT_TRIM_END_MS
+}
+
+fn default_pipewire_runtime_dir() -> String {
+    DEFAULT_PIPEWIRE_RUNTIME_DIR.to_string()
 }
 
 /// Push-to-Talk STT and spoken reply TTS configuration.
@@ -270,6 +277,9 @@ pub struct VoiceConfig {
     /// Tail transient (ms) trimmed from the end of PTT capture for Space release click (`0..=500`).
     #[serde(default = "default_ptt_trim_end_ms")]
     pub ptt_trim_end_ms: u32,
+    /// Shared PipeWire runtime directory checked dynamically per audio op before ALSA fallback.
+    #[serde(default = "default_pipewire_runtime_dir")]
+    pub pipewire_runtime_dir: String,
 }
 
 impl Default for VoiceConfig {
@@ -287,6 +297,7 @@ impl Default for VoiceConfig {
             tts_lead_in_ms: DEFAULT_TTS_LEAD_IN_MS,
             ptt_trim_start_ms: DEFAULT_PTT_TRIM_START_MS,
             ptt_trim_end_ms: DEFAULT_PTT_TRIM_END_MS,
+            pipewire_runtime_dir: default_pipewire_runtime_dir(),
         }
     }
 }
@@ -339,6 +350,7 @@ impl fmt::Debug for VoiceConfig {
             .field("tts_lead_in_ms", &self.tts_lead_in_ms)
             .field("ptt_trim_start_ms", &self.ptt_trim_start_ms)
             .field("ptt_trim_end_ms", &self.ptt_trim_end_ms)
+            .field("pipewire_runtime_dir", &self.pipewire_runtime_dir)
             .finish()
     }
 }
@@ -827,6 +839,7 @@ mod tests {
         assert_eq!(parsed.voice.tts_lead_in_ms, 650);
         assert_eq!(parsed.voice.ptt_trim_start_ms, 250);
         assert_eq!(parsed.voice.ptt_trim_end_ms, 120);
+        assert_eq!(parsed.voice.pipewire_runtime_dir, "/run/pipewire-shared");
         assert!(!parsed.voice.is_stt_configured());
 
         let with_key = VoiceConfig {

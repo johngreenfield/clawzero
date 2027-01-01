@@ -11,6 +11,21 @@ for grp in video i2c input audio render gpio dialout; do
     fi
 done
 
+if command -v systemd-tmpfiles >/dev/null 2>&1 && [ -f "/usr/lib/tmpfiles.d/clawzero-pipewire.conf" ]; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/clawzero-pipewire.conf || true
+fi
+
+if command -v systemctl >/dev/null 2>&1 && [ -d "/run/user" ]; then
+    for user_dir in /run/user/*; do
+        [ -d "$user_dir" ] || continue
+        uid="$(basename "$user_dir")"
+        case "$uid" in
+            0|*[!0-9]*) continue ;;
+        esac
+        systemctl --machine="${uid}@.host" --user try-restart pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null || true
+    done
+fi
+
 if command -v systemctl >/dev/null 2>&1 && [ -f "/lib/systemd/system/clawzero-daemon.service" ]; then
     systemctl daemon-reload || true
     systemctl enable clawzero-daemon.service || true

@@ -82,6 +82,8 @@ jobs:
           dpkg-deb -c "$DEB_FILE" | grep -q "usr/share/APPLaunch/share/images/clawzero.png"
           dpkg-deb -c "$DEB_FILE" | grep -q "usr/share/APPLaunch/applications/clawzero.desktop"
           dpkg-deb -c "$DEB_FILE" | grep -q "lib/systemd/system/clawzero-daemon.service"
+          dpkg-deb -c "$DEB_FILE" | grep -q "usr/lib/tmpfiles.d/clawzero-pipewire.conf"
+          dpkg-deb -c "$DEB_FILE" | grep -q "usr/share/pipewire/pipewire.conf.d/10-clawzero-socket.conf"
           PYTHONPATH=.appbuilder/scripts python3 - "$DEB_FILE" <<'PY'
           import sys
           from czdev import publish

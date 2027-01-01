@@ -1,11 +1,13 @@
 use std::f64::consts::PI;
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use clawzero_common::config::DEFAULT_PIPEWIRE_RUNTIME_DIR;
 use clawzero_common::ipc::NotificationPriority;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -47,8 +49,129 @@ pub const ALSA_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(750);
 /// Maximum total retry window for transient ALSA busy errors (10s covers back-to-back PipeWire idle-suspend holds).
 pub const ALSA_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(10);
 
-/// Environment variable to force mock ALSA capture/playback in tests (`1` / `true`).
+/// Environment variable to force mock ALSA/PipeWire capture/playback in tests (`1` / `true`).
 pub const AUDIO_MOCK_ENV: &str = "CLAWZERO_AUDIO_MOCK";
+
+/// Environment variable overriding the PipeWire runtime directory for `pw-play`/`pw-record`.
+pub const PIPEWIRE_RUNTIME_DIR_ENV: &str = "PIPEWIRE_RUNTIME_DIR";
+
+/// Resolve the PipeWire runtime directory (`PIPEWIRE_RUNTIME_DIR` env var if non-empty,
+/// else config `pipewire_runtime_dir`, else `/run/pipewire-shared`).
+pub fn resolve_pipewire_runtime_dir(configured: &str) -> String {
+    if let Ok(env_dir) = std::env::var(PIPEWIRE_RUNTIME_DIR_ENV) {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        DEFAULT_PIPEWIRE_RUNTIME_DIR.to_string()
+    }
+}
+
+/// Check dynamically whether `<runtime_dir>/pipewire-0` exists.
+pub fn pipewire_socket_available(runtime_dir: &Path) -> bool {
+    let sock = runtime_dir.join("pipewire-0");
+    std::fs::metadata(&sock).is_ok()
+}
+
+/// Detect whether `pw-play`/`pw-record` stderr indicates a PipeWire daemon connection error
+/// that should trigger automatic fallback to ALSA.
+pub fn is_pipewire_connect_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("connection refused")
+        || lower.contains("host is down")
+        || lower.contains("no such file")
+        || lower.contains("can't connect")
+        || lower.contains("cannot connect")
+        || lower.contains("failed to connect")
+        || lower.contains("unable to connect")
+        || lower.contains("connect failed")
+        || lower.contains("broken pipe")
+}
+
+#[cfg(target_os = "linux")]
+fn binary_available(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let is_exec = |p: &Path| {
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    };
+    if is_exec(&Path::new("/usr/bin").join(name)) {
+        return true;
+    }
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            if is_exec(&dir.join(name)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn pipewire_ready(runtime_dir: &str, bin: &str) -> bool {
+    pipewire_socket_available(Path::new(runtime_dir)) && binary_available(bin)
+}
+
+/// Compute DC-removed AC RMS of a 16-bit PCM channel slice.
+fn compute_ac_rms(samples: &[i16]) -> f64 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let n = samples.len() as f64;
+    let mean = samples.iter().map(|&s| f64::from(s)).sum::<f64>() / n;
+    let sq_sum = samples
+        .iter()
+        .map(|&s| {
+            let ac = f64::from(s) - mean;
+            ac * ac
+        })
+        .sum::<f64>();
+    (sq_sum / n).sqrt()
+}
+
+/// Split interleaved stereo (`L/R`) 16-bit PCM into `ch0` and `ch1`, compute each channel's
+/// DC-removed AC RMS, and return the stronger active mono channel plus its index (`0` or `1`).
+///
+/// Safely ignores any odd trailing sample. Prevents 6 dB attenuation when one mic channel is silent.
+pub fn extract_active_mono_channel(interleaved_stereo: &[i16]) -> (Vec<i16>, usize) {
+    let pair_count = interleaved_stereo.len() / 2;
+    let mut ch0 = Vec::with_capacity(pair_count);
+    let mut ch1 = Vec::with_capacity(pair_count);
+    for pair in interleaved_stereo.as_chunks::<2>().0 {
+        ch0.push(pair[0]);
+        ch1.push(pair[1]);
+    }
+    let rms0 = compute_ac_rms(&ch0);
+    let rms1 = compute_ac_rms(&ch1);
+    if rms1 > rms0 {
+        (ch1, 1)
+    } else {
+        (ch0, 0)
+    }
+}
+
+/// Active capture backend identifier used for a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureBackend {
+    PipeWire,
+    Alsa,
+}
+
+impl CaptureBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PipeWire => "pw",
+            Self::Alsa => "alsa",
+        }
+    }
+}
 
 /// Shared ALSA hardware lock preventing concurrent `arecord`/`aplay` collisions on ES8389Audio.
 #[derive(Debug, Clone, Default)]
@@ -63,10 +186,11 @@ impl AudioEngine {
         }
     }
 
-    /// Record a bounded mono 16-bit PCM WAV clip via `arecord`.
+    /// Record a bounded mono 16-bit PCM WAV clip (PipeWire-first with ALSA fallback).
     pub async fn record(
         &self,
         device: &str,
+        pw_runtime_dir: &str,
         params_json: Option<&str>,
     ) -> Result<AudioRecordPayload, AudioError> {
         let opts = parse_record_params(params_json)?;
@@ -79,8 +203,14 @@ impl AudioEngine {
             ((opts.sample_rate as u64 * 2 * opts.duration_ms) / 1000) as usize & !1;
         let target_pcm_bytes = requested_pcm_bytes.min(max_pcm_bytes);
 
-        let raw_pcm =
-            capture_raw_pcm(device, opts.sample_rate, opts.duration_ms, target_pcm_bytes).await?;
+        let raw_pcm = capture_raw_pcm(
+            device,
+            pw_runtime_dir,
+            opts.sample_rate,
+            opts.duration_ms,
+            target_pcm_bytes,
+        )
+        .await?;
 
         let trimmed_len = raw_pcm.len().min(target_pcm_bytes) & !1;
         let pcm_slice = &raw_pcm[..trimmed_len];
@@ -112,10 +242,11 @@ impl AudioEngine {
         })
     }
 
-    /// Play either a synthesized built-in tone or a validated base64 WAV clip via `aplay`.
+    /// Play either a synthesized built-in tone or a validated base64 WAV clip (PipeWire-first with ALSA fallback).
     pub async fn play(
         &self,
         device: &str,
+        pw_runtime_dir: &str,
         params_json: Option<&str>,
     ) -> Result<AudioPlayPayload, AudioError> {
         let parsed = parse_play_params(params_json)?;
@@ -126,7 +257,7 @@ impl AudioEngine {
                 let pcm = synthesize_tone_pcm16(tone);
                 let duration_ms =
                     ((pcm.len() as u64) * 1000) / (u64::from(DEFAULT_AUDIO_SAMPLE_RATE) * 2);
-                play_raw_pcm_16k_mono(device, &pcm, AUDIO_PLAY_TIMEOUT).await?;
+                play_raw_pcm_16k_mono(device, pw_runtime_dir, &pcm, AUDIO_PLAY_TIMEOUT).await?;
                 Ok(AudioPlayPayload {
                     played: true,
                     mode: "tone".to_string(),
@@ -134,7 +265,7 @@ impl AudioEngine {
                 })
             }
             ParsedPlayInput::Wav { bytes, duration_ms } => {
-                play_wav_bytes(device, &bytes, AUDIO_PLAY_TIMEOUT).await?;
+                play_wav_bytes(device, pw_runtime_dir, &bytes, AUDIO_PLAY_TIMEOUT).await?;
                 Ok(AudioPlayPayload {
                     played: true,
                     mode: "wav".to_string(),
@@ -147,22 +278,27 @@ impl AudioEngine {
     /// Attempt to play a notification chime without blocking or queueing behind active ClawZero audio I/O.
     ///
     /// Returns `Ok(true)` if played, `Ok(false)` if skipped because ClawZero audio is currently busy,
-    /// or `Err(AudioError)` if ALSA playback failed (after bounded busy retries).
+    /// or `Err(AudioError)` if playback failed.
     pub async fn try_play_chime_nonblocking(
         &self,
         device: &str,
+        pw_runtime_dir: &str,
         tone: BuiltInTone,
     ) -> Result<bool, AudioError> {
         let Ok(_guard) = self.lock.try_lock() else {
             return Ok(false);
         };
         let pcm = synthesize_tone_pcm16(tone);
-        play_raw_pcm_16k_mono(device, &pcm, Duration::from_secs(6)).await?;
+        play_raw_pcm_16k_mono(device, pw_runtime_dir, &pcm, Duration::from_secs(6)).await?;
         Ok(true)
     }
 
     /// Play a subtle, brief end-tick after PTT capture closes (non-blocking).
-    pub async fn try_play_end_tick_nonblocking(&self, device: &str) -> Result<bool, AudioError> {
+    pub async fn try_play_end_tick_nonblocking(
+        &self,
+        device: &str,
+        pw_runtime_dir: &str,
+    ) -> Result<bool, AudioError> {
         let Ok(_guard) = self.lock.try_lock() else {
             return Ok(false);
         };
@@ -170,17 +306,19 @@ impl AudioEngine {
         append_silence(&mut pcm, 120);
         append_sine_segment(&mut pcm, 740.0, 65, 0.30);
         append_silence(&mut pcm, 80);
-        play_raw_pcm_16k_mono(device, &pcm, Duration::from_secs(4)).await?;
+        play_raw_pcm_16k_mono(device, pw_runtime_dir, &pcm, Duration::from_secs(4)).await?;
         Ok(true)
     }
 
-    /// Start an interruptible Push-to-Talk microphone capture at 16 kHz 16-bit mono PCM.
+    /// Start an interruptible Push-to-Talk microphone capture at 16 kHz 16-bit PCM
+    /// (PipeWire-first stereo with active-channel extraction, falling back to ALSA mono).
     ///
     /// Shares the audio mutex with `audio.record` so concurrent mic access fails gracefully
     /// with `"Microphone busy"`.
     pub fn try_start_ptt(
         &self,
         device: &str,
+        pw_runtime_dir: &str,
         max_secs: u32,
     ) -> Result<PttCaptureHandle, AudioError> {
         let guard = self
@@ -190,7 +328,7 @@ impl AudioEngine {
             .map_err(|_| AudioError::Unavailable("Microphone busy".to_string()))?;
 
         let max_secs = max_secs.clamp(5, 60);
-        let max_pcm_bytes = (max_secs as usize) * (DEFAULT_AUDIO_SAMPLE_RATE as usize) * 2;
+        let max_mono_pcm_bytes = (max_secs as usize) * (DEFAULT_AUDIO_SAMPLE_RATE as usize) * 2;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let finished_flag = Arc::new(AtomicBool::new(false));
         let started_at = Instant::now();
@@ -198,9 +336,12 @@ impl AudioEngine {
         let task_stop = Arc::clone(&stop_flag);
         let task_finished = Arc::clone(&finished_flag);
         let dev = device.to_string();
+        let pw_dir = resolve_pipewire_runtime_dir(pw_runtime_dir);
 
         let task = tokio::spawn(async move {
-            let res = capture_ptt_pcm_stream(&dev, max_secs, max_pcm_bytes, task_stop).await;
+            let res =
+                capture_ptt_pcm_stream(&dev, &pw_dir, max_secs, max_mono_pcm_bytes, task_stop)
+                    .await;
             task_finished.store(true, Ordering::SeqCst);
             res
         });
@@ -214,12 +355,12 @@ impl AudioEngine {
         })
     }
 
-    /// Play an arbitrary validated 16-bit PCM WAV buffer (16 kHz / 24 kHz / 44.1 kHz / 48 kHz,
-    /// mono or stereo, with any extra RIFF chunks skipped) with optional leading silence pad
-    /// and immediate barge-in cancellation.
+    /// Play an arbitrary validated 16-bit PCM WAV buffer (PipeWire-first with ALSA fallback)
+    /// with optional leading silence pad and immediate barge-in cancellation.
     pub async fn play_wav_interruptible(
         &self,
         device: &str,
+        pw_runtime_dir: &str,
         wav: &[u8],
         lead_in_ms: u32,
         cancel: Arc<AtomicBool>,
@@ -234,7 +375,16 @@ impl AudioEngine {
             return Ok(0);
         }
         let pcm = &padded[parsed.pcm_offset..parsed.pcm_offset + parsed.pcm_len];
-        play_pcm_interruptible(device, pcm, parsed.sample_rate, parsed.channels, cancel).await?;
+        let resolved_pw = resolve_pipewire_runtime_dir(pw_runtime_dir);
+        play_pcm_interruptible(
+            device,
+            &resolved_pw,
+            pcm,
+            parsed.sample_rate,
+            parsed.channels,
+            cancel,
+        )
+        .await?;
         Ok(parsed.duration_ms)
     }
 }
@@ -242,6 +392,8 @@ impl AudioEngine {
 /// Summary metrics emitted by [`condition_ptt_pcm_with_report`] for diagnostic logging.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PttConditionReport {
+    pub backend: &'static str,
+    pub channel: usize,
     pub trimmed_start_samples: usize,
     pub trimmed_end_samples: usize,
     pub rms_ref: f64,
@@ -250,12 +402,12 @@ pub struct PttConditionReport {
     pub gain: f64,
 }
 
-/// Active Push-to-Talk microphone capture handle holding the ALSA lock until stopped or cancelled.
+/// Active Push-to-Talk microphone capture handle holding the audio lock until stopped or cancelled.
 pub struct PttCaptureHandle {
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
     finished_flag: Arc<AtomicBool>,
-    task: JoinHandle<Result<Vec<u8>, AudioError>>,
+    task: JoinHandle<Result<(Vec<u8>, CaptureBackend), AudioError>>,
     _guard: OwnedMutexGuard<()>,
 }
 
@@ -292,24 +444,30 @@ impl PttCaptureHandle {
     ) -> Result<(Vec<u8>, u64, PttConditionReport), AudioError> {
         let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
         self.stop_flag.store(true, Ordering::SeqCst);
-        let pcm = self
+        let (pcm, backend) = self
             .task
             .await
             .map_err(|e| AudioError::Unavailable(format!("PTT capture task failed: {e}")))??;
         drop(self._guard);
 
-        let samples: Vec<i16> = pcm
+        let raw_samples: Vec<i16> = pcm
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&c| i16::from_le_bytes(c))
             .collect();
-        let (conditioned, report) = condition_ptt_pcm_with_report(
-            &samples,
+        let (mono_samples, channel) = match backend {
+            CaptureBackend::PipeWire => extract_active_mono_channel(&raw_samples),
+            CaptureBackend::Alsa => (raw_samples, 0),
+        };
+        let (conditioned, mut report) = condition_ptt_pcm_with_report(
+            &mono_samples,
             DEFAULT_AUDIO_SAMPLE_RATE,
             trim_start_ms,
             trim_end_ms,
         );
+        report.backend = backend.as_str();
+        report.channel = channel;
         let mut conditioned_bytes = Vec::with_capacity(conditioned.len() * 2);
         for s in conditioned {
             conditioned_bytes.extend_from_slice(&s.to_le_bytes());
@@ -675,6 +833,8 @@ pub fn condition_ptt_pcm_with_report(
         return (
             Vec::new(),
             PttConditionReport {
+                backend: "alsa",
+                channel: 0,
                 trimmed_start_samples: 0,
                 trimmed_end_samples: 0,
                 rms_ref: 0.0,
@@ -779,6 +939,8 @@ pub fn condition_ptt_pcm_with_report(
     (
         out,
         PttConditionReport {
+            backend: "alsa",
+            channel: 0,
             trimmed_start_samples,
             trimmed_end_samples,
             rms_ref,
@@ -1030,16 +1192,105 @@ fn is_audio_mock() -> bool {
 #[cfg(target_os = "linux")]
 async fn capture_raw_pcm(
     device: &str,
+    pw_runtime_dir: &str,
     sample_rate: u32,
     duration_ms: u64,
     target_pcm_bytes: usize,
 ) -> Result<Vec<u8>, AudioError> {
     use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
     use tokio::process::Command;
     use tokio::time::timeout;
 
     if is_audio_mock() {
         return Ok(vec![0u8; target_pcm_bytes]);
+    }
+
+    let resolved_pw = resolve_pipewire_runtime_dir(pw_runtime_dir);
+    if pipewire_ready(&resolved_pw, "pw-record") {
+        let rate_str = sample_rate.to_string();
+        let target_stereo_bytes = target_pcm_bytes.saturating_mul(2);
+        let mut cmd = Command::new("pw-record");
+        cmd.env(PIPEWIRE_RUNTIME_DIR_ENV, &resolved_pw)
+            .args([
+                "--raw",
+                "--rate",
+                &rate_str,
+                "--format",
+                "s16",
+                "--channels",
+                "2",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        if let Ok(mut child) = cmd.spawn() {
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut stderr_pipe = child.stderr.take();
+                let mut stereo_buf = Vec::with_capacity(target_stereo_bytes.min(512 * 1024));
+                let mut chunk = [0u8; 2048];
+                let deadline =
+                    Instant::now() + Duration::from_millis(duration_ms.saturating_add(300));
+                let mut sigint_sent = false;
+
+                loop {
+                    if !sigint_sent
+                        && (stereo_buf.len() >= target_stereo_bytes || Instant::now() >= deadline)
+                    {
+                        if let Some(pid) = child.id() {
+                            unsafe {
+                                libc::kill(pid as libc::pid_t, libc::SIGINT);
+                            }
+                        }
+                        sigint_sent = true;
+                        break;
+                    }
+                    match timeout(Duration::from_millis(30), stdout.read(&mut chunk)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
+                            let rem = target_stereo_bytes.saturating_sub(stereo_buf.len());
+                            stereo_buf.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                        Ok(Err(_)) => break,
+                        Err(_) => {}
+                    }
+                }
+
+                let _ = timeout(Duration::from_millis(300), child.wait()).await;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+
+                if !stereo_buf.is_empty() {
+                    let stereo_i16: Vec<i16> = stereo_buf
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| i16::from_le_bytes(c))
+                        .collect();
+                    let (mono, _) = extract_active_mono_channel(&stereo_i16);
+                    let mut mono_bytes = Vec::with_capacity(mono.len() * 2);
+                    for s in mono {
+                        mono_bytes.extend_from_slice(&s.to_le_bytes());
+                    }
+                    return Ok(mono_bytes);
+                }
+
+                let mut se_buf = Vec::new();
+                if let Some(mut se) = stderr_pipe.take() {
+                    let _ = timeout(Duration::from_millis(150), se.read_to_end(&mut se_buf)).await;
+                }
+                let se_str = String::from_utf8_lossy(&se_buf);
+                if !is_pipewire_connect_error(&se_str) && !se_str.trim().is_empty() {
+                    eprintln!(
+                        "clawzero-daemon: pw-record failed, falling back to ALSA: {}",
+                        se_str.trim()
+                    );
+                }
+            }
+        }
     }
 
     let ceil_secs = duration_ms.div_ceil(1000).max(1);
@@ -1094,6 +1345,7 @@ async fn capture_raw_pcm(
 #[cfg(not(target_os = "linux"))]
 async fn capture_raw_pcm(
     _device: &str,
+    _pw_runtime_dir: &str,
     _sample_rate: u32,
     _duration_ms: u64,
     target_pcm_bytes: usize,
@@ -1105,24 +1357,39 @@ async fn capture_raw_pcm(
 #[cfg(target_os = "linux")]
 async fn play_raw_pcm_16k_mono(
     device: &str,
+    pw_runtime_dir: &str,
     pcm: &[u8],
     hard_timeout: Duration,
 ) -> Result<(), AudioError> {
     if is_audio_mock() {
         return Ok(());
     }
-    let args = [
-        "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-",
-    ];
-    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
-        pipe_to_aplay(&args, pcm, hard_timeout)
-    })
+    let resolved_pw = resolve_pipewire_runtime_dir(pw_runtime_dir);
+    let cancel = Arc::new(AtomicBool::new(false));
+    tokio::time::timeout(
+        hard_timeout,
+        play_pcm_interruptible(
+            device,
+            &resolved_pw,
+            pcm,
+            DEFAULT_AUDIO_SAMPLE_RATE,
+            1,
+            cancel,
+        ),
+    )
     .await
+    .map_err(|_| {
+        AudioError::Timeout(format!(
+            "audio playback timed out after {} ms",
+            hard_timeout.as_millis()
+        ))
+    })?
 }
 
 #[cfg(not(target_os = "linux"))]
 async fn play_raw_pcm_16k_mono(
     _device: &str,
+    _pw_runtime_dir: &str,
     _pcm: &[u8],
     _hard_timeout: Duration,
 ) -> Result<(), AudioError> {
@@ -1133,22 +1400,41 @@ async fn play_raw_pcm_16k_mono(
 #[cfg(target_os = "linux")]
 async fn play_wav_bytes(
     device: &str,
+    pw_runtime_dir: &str,
     wav: &[u8],
     hard_timeout: Duration,
 ) -> Result<(), AudioError> {
     if is_audio_mock() {
         return Ok(());
     }
-    let args = ["-D", device, "-q", "-"];
-    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
-        pipe_to_aplay(&args, wav, hard_timeout)
-    })
+    let parsed = parse_wav_pcm16(wav, MAX_AUDIO_WAV_BYTES)?;
+    let pcm = &wav[parsed.pcm_offset..parsed.pcm_offset + parsed.pcm_len];
+    let resolved_pw = resolve_pipewire_runtime_dir(pw_runtime_dir);
+    let cancel = Arc::new(AtomicBool::new(false));
+    tokio::time::timeout(
+        hard_timeout,
+        play_pcm_interruptible(
+            device,
+            &resolved_pw,
+            pcm,
+            parsed.sample_rate,
+            parsed.channels,
+            cancel,
+        ),
+    )
     .await
+    .map_err(|_| {
+        AudioError::Timeout(format!(
+            "WAV playback timed out after {} ms",
+            hard_timeout.as_millis()
+        ))
+    })?
 }
 
 #[cfg(not(target_os = "linux"))]
 async fn play_wav_bytes(
     _device: &str,
+    _pw_runtime_dir: &str,
     _wav: &[u8],
     _hard_timeout: Duration,
 ) -> Result<(), AudioError> {
@@ -1157,69 +1443,147 @@ async fn play_wav_bytes(
 }
 
 #[cfg(target_os = "linux")]
-async fn pipe_to_aplay(
-    args: &[&str],
-    data: &[u8],
-    hard_timeout: Duration,
-) -> Result<(), AudioError> {
-    use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
-    use tokio::process::Command;
-    use tokio::time::timeout;
+async fn capture_ptt_pcm_stream(
+    device: &str,
+    pw_runtime_dir: &str,
+    max_secs: u32,
+    max_mono_pcm_bytes: usize,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<(Vec<u8>, CaptureBackend), AudioError> {
+    if is_audio_mock() {
+        let pcm = capture_ptt_mock_stream(max_secs, max_mono_pcm_bytes, stop_flag).await?;
+        return Ok((pcm, CaptureBackend::Alsa));
+    }
 
-    let mut child = Command::new("aplay")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| AudioError::Unavailable(format!("failed to execute aplay: {e}")))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| AudioError::Unavailable("aplay stdin unavailable".to_string()))?;
-
-    let payload = data.to_vec();
-    let run = async move {
-        stdin
-            .write_all(&payload)
-            .await
-            .map_err(|e| AudioError::Unavailable(format!("failed writing to aplay stdin: {e}")))?;
-        let _ = stdin.shutdown().await;
-        drop(stdin);
-
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| AudioError::Unavailable(format!("aplay wait failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let detail = stderr
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("non-zero exit status")
-                .trim();
-            return Err(AudioError::Unavailable(format!(
-                "aplay failed ({}): {detail}",
-                output.status
-            )));
+    if pipewire_ready(pw_runtime_dir, "pw-record") {
+        let max_stereo_bytes = max_mono_pcm_bytes.saturating_mul(2);
+        match capture_ptt_pipewire_stream(
+            pw_runtime_dir,
+            max_secs,
+            max_stereo_bytes,
+            Arc::clone(&stop_flag),
+        )
+        .await
+        {
+            Ok(pcm) => return Ok((pcm, CaptureBackend::PipeWire)),
+            Err((true, msg)) if !stop_flag.load(Ordering::Relaxed) => {
+                eprintln!(
+                    "clawzero-daemon: pw-record connect failed ({msg}); falling back to ALSA"
+                );
+            }
+            Err((_, msg)) => return Err(AudioError::Unavailable(msg)),
         }
-        Ok(())
-    };
+    }
 
-    timeout(hard_timeout, run).await.map_err(|_| {
-        AudioError::Timeout(format!(
-            "aplay timed out after {} ms",
-            hard_timeout.as_millis()
-        ))
-    })?
+    let pcm = capture_ptt_alsa_stream(device, max_secs, max_mono_pcm_bytes, stop_flag).await?;
+    Ok((pcm, CaptureBackend::Alsa))
 }
 
 #[cfg(target_os = "linux")]
-async fn capture_ptt_pcm_stream(
+async fn capture_ptt_pipewire_stream(
+    pw_runtime_dir: &str,
+    max_secs: u32,
+    max_stereo_bytes: usize,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<Vec<u8>, (bool, String)> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+
+    let mut child = Command::new("pw-record")
+        .env(PIPEWIRE_RUNTIME_DIR_ENV, pw_runtime_dir)
+        .args([
+            "--raw",
+            "--rate",
+            "16000",
+            "--format",
+            "s16",
+            "--channels",
+            "2",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| (true, format!("failed to execute pw-record: {e}")))?;
+
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| (false, "pw-record stdout unavailable".to_string()))?;
+    let mut stderr_pipe = child.stderr.take();
+
+    let mut pcm = Vec::with_capacity(128 * 1024);
+    let mut chunk = [0u8; 2048]; // ~32 ms stereo at 16 kHz S16_LE
+    let deadline = Instant::now() + Duration::from_secs(u64::from(max_secs));
+    let mut sigint_deadline: Option<Instant> = None;
+
+    loop {
+        if sigint_deadline.is_none()
+            && (stop_flag.load(Ordering::Relaxed)
+                || pcm.len() >= max_stereo_bytes
+                || Instant::now() >= deadline)
+        {
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGINT);
+                }
+            }
+            sigint_deadline = Some(Instant::now() + Duration::from_millis(400));
+        }
+
+        if let Some(grace_end) = sigint_deadline {
+            if Instant::now() >= grace_end {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break;
+            }
+        }
+
+        match tokio::time::timeout(Duration::from_millis(30), stdout.read(&mut chunk)).await {
+            Ok(Ok(0)) => {
+                let _ = child.wait().await;
+                break;
+            }
+            Ok(Ok(n)) => {
+                let remaining = max_stereo_bytes.saturating_sub(pcm.len());
+                pcm.extend_from_slice(&chunk[..n.min(remaining)]);
+                if pcm.len() >= max_stereo_bytes {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break;
+                }
+            }
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err((false, format!("pw-record read failed: {err}")));
+            }
+            Err(_) => {}
+        }
+    }
+
+    if pcm.is_empty() && !stop_flag.load(Ordering::Relaxed) {
+        let mut stderr_buf = Vec::new();
+        if let Some(mut se) = stderr_pipe.take() {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(200), se.read_to_end(&mut stderr_buf))
+                    .await;
+        }
+        let stderr_str = String::from_utf8_lossy(&stderr_buf);
+        let detail = stderr_str.trim();
+        if is_pipewire_connect_error(detail) || !detail.is_empty() {
+            return Err((is_pipewire_connect_error(detail), detail.to_string()));
+        }
+    }
+
+    Ok(pcm)
+}
+
+#[cfg(target_os = "linux")]
+async fn capture_ptt_alsa_stream(
     device: &str,
     max_secs: u32,
     max_pcm_bytes: usize,
@@ -1228,10 +1592,6 @@ async fn capture_ptt_pcm_stream(
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
     use tokio::process::Command;
-
-    if is_audio_mock() {
-        return capture_ptt_mock_stream(max_secs, max_pcm_bytes, stop_flag).await;
-    }
 
     let secs_str = max_secs.to_string();
     let mut child = Command::new("arecord")
@@ -1262,8 +1622,6 @@ async fn capture_ptt_pcm_stream(
                 || pcm.len() >= max_pcm_bytes
                 || Instant::now() >= deadline)
         {
-            // Send SIGINT so arecord flushes its final buffered PCM to stdout cleanly,
-            // waiting up to 400 ms before falling back to SIGKILL.
             if let Some(pid) = child.id() {
                 unsafe {
                     libc::kill(pid as libc::pid_t, libc::SIGINT);
@@ -1301,9 +1659,7 @@ async fn capture_ptt_pcm_stream(
                     "arecord read failed: {err}"
                 )));
             }
-            Err(_) => {
-                // Poll stop_flag / SIGINT grace deadline every 30 ms.
-            }
+            Err(_) => {}
         }
     }
 
@@ -1313,11 +1669,13 @@ async fn capture_ptt_pcm_stream(
 #[cfg(not(target_os = "linux"))]
 async fn capture_ptt_pcm_stream(
     _device: &str,
+    _pw_runtime_dir: &str,
     max_secs: u32,
-    max_pcm_bytes: usize,
+    max_mono_pcm_bytes: usize,
     stop_flag: Arc<AtomicBool>,
-) -> Result<Vec<u8>, AudioError> {
-    capture_ptt_mock_stream(max_secs, max_pcm_bytes, stop_flag).await
+) -> Result<(Vec<u8>, CaptureBackend), AudioError> {
+    let pcm = capture_ptt_mock_stream(max_secs, max_mono_pcm_bytes, stop_flag).await?;
+    Ok((pcm, CaptureBackend::Alsa))
 }
 
 async fn capture_ptt_mock_stream(
@@ -1341,6 +1699,142 @@ async fn capture_ptt_mock_stream(
 
 #[cfg(target_os = "linux")]
 async fn play_pcm_interruptible(
+    device: &str,
+    pw_runtime_dir: &str,
+    pcm: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), AudioError> {
+    if is_audio_mock() {
+        return Ok(());
+    }
+
+    if pipewire_ready(pw_runtime_dir, "pw-play") {
+        match play_pcm_pipewire_interruptible(
+            pw_runtime_dir,
+            pcm,
+            sample_rate,
+            channels,
+            Arc::clone(&cancel),
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err((true, msg)) if !cancel.load(Ordering::Relaxed) => {
+                eprintln!("clawzero-daemon: pw-play connect failed ({msg}); falling back to ALSA");
+            }
+            Err((_, msg)) => return Err(AudioError::Unavailable(msg)),
+        }
+    }
+
+    play_pcm_alsa_interruptible(device, pcm, sample_rate, channels, cancel).await
+}
+
+#[cfg(target_os = "linux")]
+async fn play_pcm_pipewire_interruptible(
+    pw_runtime_dir: &str,
+    pcm: &[u8],
+    sample_rate: u32,
+    channels: u16,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), (bool, String)> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::process::Command;
+
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    let rate_str = sample_rate.to_string();
+    let ch_str = channels.to_string();
+    let bytes_per_frame = usize::from(channels) * 2;
+    let slice_bytes = (((sample_rate as usize * bytes_per_frame) / 40).max(bytes_per_frame)
+        / bytes_per_frame)
+        * bytes_per_frame;
+
+    let mut child = Command::new("pw-play")
+        .env(PIPEWIRE_RUNTIME_DIR_ENV, pw_runtime_dir)
+        .args([
+            "--raw",
+            "--rate",
+            &rate_str,
+            "--channels",
+            &ch_str,
+            "--format",
+            "s16",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| (true, format!("failed to execute pw-play: {e}")))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| (false, "pw-play stdin unavailable".to_string()))?;
+    let mut stderr_pipe = child.stderr.take();
+
+    let mut write_err_msg: Option<String> = None;
+    for chunk in pcm.chunks(slice_bytes) {
+        if cancel.load(Ordering::Relaxed) {
+            drop(stdin);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        if let Err(err) = stdin.write_all(chunk).await {
+            if cancel.load(Ordering::Relaxed) {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
+            write_err_msg = Some(err.to_string());
+            break;
+        }
+    }
+    let _ = stdin.shutdown().await;
+    drop(stdin);
+
+    let exit_status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(_) => break None,
+        }
+    };
+
+    if write_err_msg.is_none() && exit_status.is_some_and(|st| st.success()) {
+        return Ok(());
+    }
+
+    let mut stderr_buf = Vec::new();
+    if let Some(mut se) = stderr_pipe.take() {
+        let _ =
+            tokio::time::timeout(Duration::from_millis(250), se.read_to_end(&mut stderr_buf)).await;
+    }
+    let stderr_str = String::from_utf8_lossy(&stderr_buf).to_string();
+    let is_connect = is_pipewire_connect_error(&stderr_str)
+        || write_err_msg
+            .as_deref()
+            .is_some_and(is_pipewire_connect_error);
+    let formatted = format_aplay_failure(exit_status, &stderr_str, write_err_msg.as_deref())
+        .replace("aplay", "pw-play");
+    Err((is_connect, formatted))
+}
+
+#[cfg(target_os = "linux")]
+async fn play_pcm_alsa_interruptible(
     device: &str,
     pcm: &[u8],
     sample_rate: u32,
@@ -1457,6 +1951,7 @@ async fn play_pcm_interruptible(
 #[cfg(not(target_os = "linux"))]
 async fn play_pcm_interruptible(
     _device: &str,
+    _pw_runtime_dir: &str,
     _pcm: &[u8],
     _sample_rate: u32,
     _channels: u16,
@@ -1870,5 +2365,59 @@ mod tests {
             Some("Broken pipe (os error 32)"),
         );
         assert!(non_retry.contains("Channels count non available"));
+    }
+
+    #[test]
+    fn extracts_stronger_active_mono_channel_from_interleaved_stereo() {
+        // ch0 has speech (ac_rms ~ 60), ch1 is near-silent (ac_rms ~ 1) + odd trailing sample
+        let mut stereo = Vec::with_capacity(2001);
+        for i in 0..1000 {
+            let speech = ((2.0 * PI * 300.0 * (i as f64) / 16_000.0).sin() * 85.0).round() as i16;
+            let quiet = if i % 2 == 0 { 1 } else { -1 };
+            stereo.push(speech);
+            stereo.push(quiet);
+        }
+        stereo.push(9999); // odd trailing sample must be safely ignored
+
+        let (mono0, ch0) = extract_active_mono_channel(&stereo);
+        assert_eq!(ch0, 0);
+        assert_eq!(mono0.len(), 1000);
+        assert_eq!(
+            mono0[10], stereo[20],
+            "zero amplitude loss on active channel"
+        );
+
+        // Reversed: ch1 has speech, ch0 is near-silent
+        let mut reversed = Vec::with_capacity(2000);
+        for i in 0..1000 {
+            let quiet = if i % 2 == 0 { 1 } else { -1 };
+            let speech = ((2.0 * PI * 300.0 * (i as f64) / 16_000.0).sin() * 85.0).round() as i16;
+            reversed.push(quiet);
+            reversed.push(speech);
+        }
+        let (mono1, ch1) = extract_active_mono_channel(&reversed);
+        assert_eq!(ch1, 1);
+        assert_eq!(mono1.len(), 1000);
+        assert_eq!(mono1[10], reversed[21]);
+    }
+
+    #[test]
+    fn detects_pipewire_socket_dynamically_and_classifies_connect_errors() {
+        let dir = std::env::temp_dir().join(format!("clawzero-pw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(!pipewire_socket_available(&dir));
+        std::fs::write(dir.join("pipewire-0"), b"").unwrap();
+        assert!(pipewire_socket_available(&dir));
+
+        assert!(is_pipewire_connect_error("can't connect: Host is down"));
+        assert!(is_pipewire_connect_error(
+            "failed to connect: Connection refused"
+        ));
+        assert!(is_pipewire_connect_error("No such file or directory"));
+        assert!(!is_pipewire_connect_error("invalid sample rate 999999"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

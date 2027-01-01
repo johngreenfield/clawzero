@@ -1162,6 +1162,7 @@ async fn dispatch_node_invoke(
         audio_mic_enabled,
         audio_speaker_enabled,
         audio_device,
+        pw_runtime_dir,
         audio_engine,
         location_enabled,
         expansion_manager,
@@ -1185,6 +1186,7 @@ async fn dispatch_node_invoke(
             cfg.audio_mic_enabled,
             cfg.audio_speaker_enabled,
             cfg.audio_device.clone(),
+            cfg.voice.pipewire_runtime_dir.clone(),
             guard.audio_engine(),
             cfg.location_enabled,
             guard.expansion_manager(),
@@ -1311,7 +1313,7 @@ async fn dispatch_node_invoke(
                 )
             } else {
                 match audio_engine
-                    .record(&audio_device, req.params_json.as_deref())
+                    .record(&audio_device, &pw_runtime_dir, req.params_json.as_deref())
                     .await
                 {
                     Ok(payload) => {
@@ -1334,7 +1336,7 @@ async fn dispatch_node_invoke(
                 )
             } else {
                 match audio_engine
-                    .play(&audio_device, req.params_json.as_deref())
+                    .play(&audio_device, &pw_runtime_dir, req.params_json.as_deref())
                     .await
                 {
                     Ok(payload) => {
