@@ -220,7 +220,7 @@ impl AppState {
         Self {
             screen: Screen::Status,
             status: None,
-            daemon_reachable: false,
+            daemon_reachable: true,
             daemon_error: None,
             connect_index: 0,
             caps_index: 0,
@@ -240,6 +240,11 @@ impl AppState {
         self.status = Some(status);
         self.daemon_reachable = true;
         self.daemon_error = None;
+    }
+
+    /// Returns `true` only after an actual IPC request has failed (never while initial fetch is in flight).
+    pub fn is_daemon_unreachable(&self) -> bool {
+        !self.daemon_reachable && self.daemon_error.is_some()
     }
 
     pub fn apply_notifications(&mut self, list: Vec<NotificationEntry>) {
@@ -1608,5 +1613,18 @@ mod tests {
                 message: "a b".to_string()
             }
         );
+    }
+
+    #[test]
+    fn initial_state_is_not_classified_as_daemon_unreachable_before_ipc_failure() {
+        let mut app = AppState::new();
+        assert!(
+            !app.is_daemon_unreachable(),
+            "fresh AppState must not flash 'Daemon Unreachable' before an IPC failure"
+        );
+        app.apply_daemon_error("connection refused".to_string());
+        assert!(app.is_daemon_unreachable());
+        app.apply_status(NodeStatus::default());
+        assert!(!app.is_daemon_unreachable());
     }
 }

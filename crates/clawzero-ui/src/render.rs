@@ -153,7 +153,7 @@ fn draw_status_screen(state: &AppState, canvas: &mut Canvas) {
     let val_style = MonoTextStyle::new(&FONT_6X10, TEXT_PRIMARY);
     let small_style = MonoTextStyle::new(&FONT_5X8, TEXT_MUTED);
 
-    if !state.daemon_reachable {
+    if state.is_daemon_unreachable() {
         draw_alert_box(
             canvas,
             24,

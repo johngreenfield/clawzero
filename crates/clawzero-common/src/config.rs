@@ -197,6 +197,12 @@ pub const DEFAULT_PTT_TRIM_START_MS: u32 = 250;
 /// Maximum configurable PTT startup trim in milliseconds.
 pub const MAX_PTT_TRIM_START_MS: u32 = 1_000;
 
+/// Default tail trim (ms) dropped from the end of PTT capture (mechanical Space key release click).
+pub const DEFAULT_PTT_TRIM_END_MS: u32 = 120;
+
+/// Maximum configurable PTT tail trim in milliseconds.
+pub const MAX_PTT_TRIM_END_MS: u32 = 500;
+
 fn default_stt_model() -> String {
     DEFAULT_STT_MODEL.to_string()
 }
@@ -215,6 +221,10 @@ fn default_tts_lead_in_ms() -> u32 {
 
 fn default_ptt_trim_start_ms() -> u32 {
     DEFAULT_PTT_TRIM_START_MS
+}
+
+fn default_ptt_trim_end_ms() -> u32 {
+    DEFAULT_PTT_TRIM_END_MS
 }
 
 /// Push-to-Talk STT and spoken reply TTS configuration.
@@ -257,6 +267,9 @@ pub struct VoiceConfig {
     /// Startup transient (ms) trimmed from the start of PTT capture for ES8389 ADC pop (`0..=1000`).
     #[serde(default = "default_ptt_trim_start_ms")]
     pub ptt_trim_start_ms: u32,
+    /// Tail transient (ms) trimmed from the end of PTT capture for Space release click (`0..=500`).
+    #[serde(default = "default_ptt_trim_end_ms")]
+    pub ptt_trim_end_ms: u32,
 }
 
 impl Default for VoiceConfig {
@@ -273,6 +286,7 @@ impl Default for VoiceConfig {
             tts_voice: None,
             tts_lead_in_ms: DEFAULT_TTS_LEAD_IN_MS,
             ptt_trim_start_ms: DEFAULT_PTT_TRIM_START_MS,
+            ptt_trim_end_ms: DEFAULT_PTT_TRIM_END_MS,
         }
     }
 }
@@ -291,6 +305,11 @@ impl VoiceConfig {
     /// Return `ptt_trim_start_ms` clamped safely to `0..=1000`.
     pub fn effective_ptt_trim_start_ms(&self) -> u32 {
         self.ptt_trim_start_ms.min(MAX_PTT_TRIM_START_MS)
+    }
+
+    /// Return `ptt_trim_end_ms` clamped safely to `0..=500`.
+    pub fn effective_ptt_trim_end_ms(&self) -> u32 {
+        self.ptt_trim_end_ms.min(MAX_PTT_TRIM_END_MS)
     }
 
     /// Return `true` when a non-empty `stt_url` is configured.
@@ -319,6 +338,7 @@ impl fmt::Debug for VoiceConfig {
             .field("tts_voice", &self.tts_voice)
             .field("tts_lead_in_ms", &self.tts_lead_in_ms)
             .field("ptt_trim_start_ms", &self.ptt_trim_start_ms)
+            .field("ptt_trim_end_ms", &self.ptt_trim_end_ms)
             .finish()
     }
 }
@@ -806,6 +826,7 @@ mod tests {
         assert_eq!(parsed.voice.ptt_max_secs, 30);
         assert_eq!(parsed.voice.tts_lead_in_ms, 650);
         assert_eq!(parsed.voice.ptt_trim_start_ms, 250);
+        assert_eq!(parsed.voice.ptt_trim_end_ms, 120);
         assert!(!parsed.voice.is_stt_configured());
 
         let with_key = VoiceConfig {
@@ -814,11 +835,13 @@ mod tests {
             ptt_max_secs: 120,
             tts_lead_in_ms: 9_999,
             ptt_trim_start_ms: 5_000,
+            ptt_trim_end_ms: 2_000,
             ..VoiceConfig::default()
         };
         assert_eq!(with_key.effective_ptt_max_secs(), 60);
         assert_eq!(with_key.effective_tts_lead_in_ms(), 1_500);
         assert_eq!(with_key.effective_ptt_trim_start_ms(), 1_000);
+        assert_eq!(with_key.effective_ptt_trim_end_ms(), 500);
         assert!(with_key.is_stt_configured());
         let dbg = format!("{with_key:?}");
         assert!(!dbg.contains("super-secret-stt-key-123"));

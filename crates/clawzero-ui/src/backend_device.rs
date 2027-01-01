@@ -440,6 +440,19 @@ pub async fn run_device(client: IpcClient) {
     let mut canvas = Canvas::new();
     let action_client = client.with_timeout(Duration::from_secs(2));
 
+    // Fetch initial status + notifications before drawing the first frame (~39 ms on Cardputer Zero)
+    // so the UI never flashes "Daemon Unreachable" on launch.
+    let init_client = action_client
+        .clone()
+        .with_timeout(Duration::from_millis(500));
+    match init_client.status().await {
+        Ok(st) => app.apply_status(st),
+        Err(err) => app.apply_daemon_error(err.to_string()),
+    }
+    if let Ok(list) = init_client.list_notifications().await {
+        app.apply_notifications(list);
+    }
+
     // Initial render
     render_app(&app, &mut canvas);
     canvas.write_to_fb_slice(&mut fb_frame, fb_w, fb_h, bpp, stride);

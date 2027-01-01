@@ -102,6 +102,18 @@ pub async fn run_sim(client: IpcClient) {
     let mut fb_buf = vec![0u32; win_w * win_h];
     let action_client = client.with_timeout(Duration::from_secs(2));
 
+    // Fetch initial status + notifications before rendering the first frame.
+    let init_client = action_client
+        .clone()
+        .with_timeout(Duration::from_millis(500));
+    match init_client.status().await {
+        Ok(st) => app.apply_status(st),
+        Err(err) => app.apply_daemon_error(err.to_string()),
+    }
+    if let Ok(list) = init_client.list_notifications().await {
+        app.apply_notifications(list);
+    }
+
     while window.is_open() {
         while let Ok(update) = status_rx.try_recv() {
             match update {

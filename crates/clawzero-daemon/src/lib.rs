@@ -1299,16 +1299,17 @@ pub async fn handle_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) ->
 /// Finalize an active PTT recording: enforce the `< 350 ms` short-tap guard, optionally play a
 /// subtle end-tick, transcribe via STT asynchronously, and dispatch via `chat.send` (`PromptOrigin::Voice`).
 async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
-    let (handle, trim_start_ms) = {
+    let (handle, trim_start_ms, trim_end_ms) = {
         let mut guard = state.lock().await;
-        let trim = guard.config.voice.effective_ptt_trim_start_ms();
-        (guard.ptt_capture.take(), trim)
+        let trim_start = guard.config.voice.effective_ptt_trim_start_ms();
+        let trim_end = guard.config.voice.effective_ptt_trim_end_ms();
+        (guard.ptt_capture.take(), trim_start, trim_end)
     };
     let Some(handle) = handle else {
         return;
     };
 
-    let (wav_bytes, elapsed_ms, report) = match handle.stop(trim_start_ms).await {
+    let (wav_bytes, elapsed_ms, report) = match handle.stop(trim_start_ms, trim_end_ms).await {
         Ok(triple) => triple,
         Err(err) => {
             let mut guard = state.lock().await;
@@ -1353,8 +1354,13 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
             Err(err) => {
                 let stt_ms = stt_started.elapsed().as_millis();
                 eprintln!(
-                    "ptt: raw_ms={elapsed_ms} trimmed_samples={} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars=0",
-                    report.trimmed_samples, report.peak_before, report.peak_after, report.gain
+                    "ptt: raw_ms={elapsed_ms} trim_start={} trim_end={} rms_ref={:.1} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars=0",
+                    report.trimmed_start_samples,
+                    report.trimmed_end_samples,
+                    report.rms_ref,
+                    report.peak_before,
+                    report.peak_after,
+                    report.gain
                 );
                 eprintln!("clawzero-daemon: STT transcription failed: {err}");
                 let mut guard = state.lock().await;
@@ -1366,8 +1372,10 @@ async fn finish_ptt_and_dispatch(state: Arc<Mutex<DaemonState>>) {
         let stt_ms = stt_started.elapsed().as_millis();
         let trimmed = transcript.trim();
         eprintln!(
-            "ptt: raw_ms={elapsed_ms} trimmed_samples={} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars={}",
-            report.trimmed_samples,
+            "ptt: raw_ms={elapsed_ms} trim_start={} trim_end={} rms_ref={:.1} peak_before={} peak_after={} gain={:.1}x stt_ms={stt_ms} transcript_chars={}",
+            report.trimmed_start_samples,
+            report.trimmed_end_samples,
+            report.rms_ref,
             report.peak_before,
             report.peak_after,
             report.gain,

@@ -242,7 +242,9 @@ impl AudioEngine {
 /// Summary metrics emitted by [`condition_ptt_pcm_with_report`] for diagnostic logging.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PttConditionReport {
-    pub trimmed_samples: usize,
+    pub trimmed_start_samples: usize,
+    pub trimmed_end_samples: usize,
+    pub rms_ref: f64,
     pub peak_before: u16,
     pub peak_after: u16,
     pub gain: f64,
@@ -280,11 +282,13 @@ impl PttCaptureHandle {
         self.finished_flag.load(Ordering::SeqCst)
     }
 
-    /// Stop capture gracefully, condition the PCM (trim ES8389 startup pop, DC removal,
-    /// 10 ms fade-in, bounded peak normalization), and return `(wav_bytes, elapsed_ms, report)`.
+    /// Stop capture gracefully, condition the PCM (trim ES8389 startup pop & Space release click,
+    /// DC removal, 10 ms edge fades, click-immune speech-envelope normalization + soft limiter),
+    /// and return `(wav_bytes, elapsed_ms, report)`.
     pub async fn stop(
         self,
         trim_start_ms: u32,
+        trim_end_ms: u32,
     ) -> Result<(Vec<u8>, u64, PttConditionReport), AudioError> {
         let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
         self.stop_flag.store(true, Ordering::SeqCst);
@@ -300,8 +304,12 @@ impl PttCaptureHandle {
             .iter()
             .map(|&c| i16::from_le_bytes(c))
             .collect();
-        let (conditioned, report) =
-            condition_ptt_pcm_with_report(&samples, DEFAULT_AUDIO_SAMPLE_RATE, trim_start_ms);
+        let (conditioned, report) = condition_ptt_pcm_with_report(
+            &samples,
+            DEFAULT_AUDIO_SAMPLE_RATE,
+            trim_start_ms,
+            trim_end_ms,
+        );
         let mut conditioned_bytes = Vec::with_capacity(conditioned.len() * 2);
         for s in conditioned {
             conditioned_bytes.extend_from_slice(&s.to_le_bytes());
@@ -625,13 +633,35 @@ pub fn prepend_wav_lead_in_silence(wav: &[u8], lead_in_ms: u32) -> Result<Vec<u8
     ))
 }
 
+/// C1-continuous soft knee limiter above `26000.0` so stray clicks/plosives never wrap or clip.
+pub fn soft_limit_i16(x: f64) -> i16 {
+    let abs_x = x.abs();
+    let limited = if abs_x <= 26_000.0 {
+        abs_x
+    } else {
+        let excess = abs_x - 26_000.0;
+        26_000.0 + 6_000.0 * (excess / (excess + 6_000.0))
+    };
+    let signed = if x < 0.0 { -limited } else { limited };
+    signed
+        .round()
+        .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
 /// Condition captured 16-bit mono PTT PCM for ES8389 hardware:
-/// 1. Trim `trim_start_ms` startup pop (only if at least 250 ms of audio remains).
+/// 1. Trim `trim_start_ms` startup pop and `trim_end_ms` Space-release click (keeping >= 350 ms).
 /// 2. Remove DC offset (subtract mean).
-/// 3. Apply a smooth 10 ms linear fade-in.
-/// 4. Apply bounded peak normalization (only if `peak >= 60`, target `23000`, gain `1.0..=32.0`).
-pub fn condition_ptt_pcm(samples: &[i16], sample_rate: u32, trim_start_ms: u32) -> Vec<i16> {
-    condition_ptt_pcm_with_report(samples, sample_rate, trim_start_ms).0
+/// 3. Apply smooth 10 ms linear fade-in and fade-out.
+/// 4. Click-immune speech-envelope normalization (20 ms frame RMS, 95th percentile excluding the
+///    3 loudest frames when `n >= 8`, silence guard `rms_ref >= 15.0`, target `3200.0`,
+///    gain `1.0..=64.0`) followed by a C1-continuous soft limiter above `26000.0`.
+pub fn condition_ptt_pcm(
+    samples: &[i16],
+    sample_rate: u32,
+    trim_start_ms: u32,
+    trim_end_ms: u32,
+) -> Vec<i16> {
+    condition_ptt_pcm_with_report(samples, sample_rate, trim_start_ms, trim_end_ms).0
 }
 
 /// Same as [`condition_ptt_pcm`], also returning [`PttConditionReport`] metrics for logging.
@@ -639,12 +669,15 @@ pub fn condition_ptt_pcm_with_report(
     samples: &[i16],
     sample_rate: u32,
     trim_start_ms: u32,
+    trim_end_ms: u32,
 ) -> (Vec<i16>, PttConditionReport) {
     if samples.is_empty() {
         return (
             Vec::new(),
             PttConditionReport {
-                trimmed_samples: 0,
+                trimmed_start_samples: 0,
+                trimmed_end_samples: 0,
+                rms_ref: 0.0,
                 peak_before: 0,
                 peak_after: 0,
                 gain: 1.0,
@@ -652,14 +685,22 @@ pub fn condition_ptt_pcm_with_report(
         );
     }
 
-    // 1. Trim ES8389 startup pop if enough audio remains (keep at least 250 ms intact).
-    let trim_samples = ((u64::from(sample_rate) * u64::from(trim_start_ms)) / 1000) as usize;
-    let min_keep = (sample_rate / 4) as usize;
-    let (slice, trimmed_samples) = if trim_samples > 0 && samples.len() > trim_samples + min_keep {
-        (&samples[trim_samples..], trim_samples)
-    } else {
-        (samples, 0)
-    };
+    // 1. Trim start & end transients while always keeping at least 350 ms of audio intact.
+    //    If shorter, skip end trim first, then start trim as needed.
+    let req_start = ((u64::from(sample_rate) * u64::from(trim_start_ms)) / 1000) as usize;
+    let req_end = ((u64::from(sample_rate) * u64::from(trim_end_ms)) / 1000) as usize;
+    let min_keep = ((u64::from(sample_rate) * 350) / 1000) as usize;
+
+    let (trimmed_start_samples, trimmed_end_samples) =
+        if samples.len() >= req_start.saturating_add(req_end).saturating_add(min_keep) {
+            (req_start, req_end)
+        } else if samples.len() >= req_start.saturating_add(min_keep) {
+            (req_start, 0)
+        } else {
+            (0, 0)
+        };
+
+    let slice = &samples[trimmed_start_samples..samples.len() - trimmed_end_samples];
 
     // 2. DC offset removal.
     let sum: f64 = slice.iter().map(|&s| f64::from(s)).sum();
@@ -673,8 +714,8 @@ pub fn condition_ptt_pcm_with_report(
         })
         .collect();
 
-    // 3. 10 ms linear fade-in after trimming.
-    let fade_samples = (((u64::from(sample_rate) * 10) / 1000) as usize).min(out.len());
+    // 3. 10 ms linear fade-in at start and 10 ms linear fade-out at end.
+    let fade_samples = (((u64::from(sample_rate) * 10) / 1000) as usize).min(out.len() / 2);
     if fade_samples > 0 {
         for (i, sample) in out.iter_mut().take(fade_samples).enumerate() {
             let scale = (i as f64) / (fade_samples as f64);
@@ -682,21 +723,55 @@ pub fn condition_ptt_pcm_with_report(
                 .round()
                 .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
         }
+        let len = out.len();
+        for i in 0..fade_samples {
+            let scale = (i as f64) / (fade_samples as f64);
+            let idx = len - 1 - i;
+            out[idx] = (f64::from(out[idx]) * scale)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        }
     }
 
-    // 4. Bounded peak normalization (silence floor guard: peak >= 60).
     let peak_before = out.iter().map(|&s| s.unsigned_abs()).max().unwrap_or(0);
-    let gain = if peak_before >= 60 {
-        (23_000.0 / f64::from(peak_before)).clamp(1.0, 32.0)
+
+    // 4. Click-immune speech-envelope normalization (20 ms frames).
+    let frame_len = ((sample_rate / 50) as usize).max(1);
+    let mut frame_rms: Vec<f64> = out
+        .chunks(frame_len)
+        .filter(|chunk| chunk.len() >= frame_len / 2)
+        .map(|chunk| {
+            let sq_sum: f64 = chunk
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s);
+                    v * v
+                })
+                .sum();
+            (sq_sum / (chunk.len() as f64)).sqrt()
+        })
+        .collect();
+
+    frame_rms.sort_by(|a, b| a.total_cmp(b));
+    let rms_ref = if frame_rms.is_empty() {
+        0.0
+    } else if frame_rms.len() >= 8 {
+        let n = frame_rms.len();
+        let idx = (((n - 1) * 95) / 100).min(n - 4);
+        frame_rms[idx]
+    } else {
+        frame_rms[frame_rms.len() / 2]
+    };
+
+    let gain = if rms_ref >= 15.0 {
+        (3_200.0 / rms_ref).clamp(1.0, 64.0)
     } else {
         1.0
     };
 
     if gain > 1.0 {
         for sample in &mut out {
-            *sample = (f64::from(*sample) * gain)
-                .round()
-                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            *sample = soft_limit_i16(f64::from(*sample) * gain);
         }
     }
 
@@ -704,7 +779,9 @@ pub fn condition_ptt_pcm_with_report(
     (
         out,
         PttConditionReport {
-            trimmed_samples,
+            trimmed_start_samples,
+            trimmed_end_samples,
+            rms_ref,
             peak_before,
             peak_after,
             gain,
@@ -856,10 +933,35 @@ pub fn synthesize_tone_pcm16(tone: BuiltInTone) -> Vec<u8> {
     pcm
 }
 
-/// Detect whether an ALSA stderr/error string indicates a transient `Device or resource busy` (`EBUSY`) condition.
+/// Detect whether an ALSA stderr/error string indicates transient device contention
+/// (`Device or resource busy`, `EBUSY`, or `audio open error`).
 pub fn is_alsa_busy_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("device or resource busy") || lower.contains("ebusy")
+    lower.contains("device or resource busy")
+        || lower.contains("ebusy")
+        || lower.contains("audio open error")
+}
+
+/// Format an `aplay` failure cleanly, always preferring captured `stderr` over a bare `Broken pipe`.
+pub fn format_aplay_failure(
+    status: Option<std::process::ExitStatus>,
+    stderr: &str,
+    write_err: Option<&str>,
+) -> String {
+    let detail = stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    match (status, detail.is_empty(), write_err) {
+        (Some(st), false, _) => format!("aplay failed ({st}): {detail}"),
+        (None, false, _) => format!("aplay failed: {detail}"),
+        (Some(st), true, Some(we)) => format!("aplay failed ({st}): {we}"),
+        (Some(st), true, None) => format!("aplay failed ({st})"),
+        (None, true, Some(we)) => format!("aplay write failed: {we}"),
+        (None, true, None) => "aplay failed".to_string(),
+    }
 }
 
 /// Retry an ALSA operation with bounded backoff when it fails with `Device or resource busy`.
@@ -1246,7 +1348,7 @@ async fn play_pcm_interruptible(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), AudioError> {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::process::Command;
 
     if is_audio_mock() {
@@ -1261,91 +1363,95 @@ async fn play_pcm_interruptible(
         / bytes_per_frame)
         * bytes_per_frame;
 
-    retry_on_alsa_busy(ALSA_BUSY_RETRY_INTERVAL, ALSA_BUSY_RETRY_BUDGET, || {
-        let rate_str = rate_str.clone();
-        let ch_str = ch_str.clone();
-        let cancel = Arc::clone(&cancel);
-        async move {
+    let retry_deadline = Instant::now() + Duration::from_secs(6);
+    let backoff_step = Duration::from_millis(250);
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+
+        let mut child = Command::new("aplay")
+            .args([
+                "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate_str, "-c", &ch_str,
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| AudioError::Unavailable(format!("failed to execute aplay: {e}")))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| AudioError::Unavailable("aplay stdin unavailable".to_string()))?;
+        let mut stderr_pipe = child.stderr.take();
+
+        let mut write_err_msg: Option<String> = None;
+        for chunk in pcm.chunks(slice_bytes) {
             if cancel.load(Ordering::Relaxed) {
+                drop(stdin);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Ok(());
             }
-            let mut child = Command::new("aplay")
-                .args([
-                    "-D", device, "-q", "-t", "raw", "-f", "S16_LE", "-r", &rate_str, "-c",
-                    &ch_str, "-",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| AudioError::Unavailable(format!("failed to execute aplay: {e}")))?;
-
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| AudioError::Unavailable("aplay stdin unavailable".to_string()))?;
-
-            for chunk in pcm.chunks(slice_bytes) {
+            if let Err(err) = stdin.write_all(chunk).await {
                 if cancel.load(Ordering::Relaxed) {
                     drop(stdin);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     return Ok(());
                 }
-                if let Err(err) = stdin.write_all(chunk).await {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = child.kill().await;
-                        let _ = child.wait().await;
-                        return Ok(());
-                    }
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Err(AudioError::Unavailable(format!(
-                        "aplay write failed: {err}"
-                    )));
-                }
-            }
-            let _ = stdin.shutdown().await;
-            drop(stdin);
-
-            // Poll for completion every 25 ms so barge-in kills draining playback promptly.
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    return Ok(());
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        if !status.success() {
-                            let mut stderr_buf = Vec::new();
-                            if let Some(mut se) = child.stderr.take() {
-                                use tokio::io::AsyncReadExt;
-                                let _ = se.read_to_end(&mut stderr_buf).await;
-                            }
-                            let stderr = String::from_utf8_lossy(&stderr_buf);
-                            let detail = stderr
-                                .lines()
-                                .rev()
-                                .find(|l| !l.trim().is_empty())
-                                .unwrap_or("non-zero exit status")
-                                .trim();
-                            return Err(AudioError::Unavailable(format!(
-                                "aplay failed ({status}): {detail}"
-                            )));
-                        }
-                        return Ok(());
-                    }
-                    Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
-                    Err(err) => {
-                        return Err(AudioError::Unavailable(format!("aplay wait failed: {err}")))
-                    }
-                }
+                write_err_msg = Some(err.to_string());
+                break;
             }
         }
-    })
-    .await
+        // Close stdin cleanly before waiting so aplay flushes (or exits with its real stderr).
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+
+        let exit_status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Err(_) => break None,
+            }
+        };
+
+        if write_err_msg.is_none() && exit_status.is_some_and(|st| st.success()) {
+            return Ok(());
+        }
+
+        let mut stderr_buf = Vec::new();
+        if let Some(mut se) = stderr_pipe.take() {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(250), se.read_to_end(&mut stderr_buf))
+                    .await;
+        }
+        let stderr_str = String::from_utf8_lossy(&stderr_buf).to_string();
+        let formatted = format_aplay_failure(exit_status, &stderr_str, write_err_msg.as_deref());
+
+        if is_alsa_busy_error(&stderr_str) && Instant::now() < retry_deadline {
+            // Sleep 250 ms in <= 50 ms increments so Esc / barge-in cancels immediately.
+            let sleep_end = (Instant::now() + backoff_step).min(retry_deadline);
+            while Instant::now() < sleep_end {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            continue;
+        }
+
+        return Err(AudioError::Unavailable(formatted));
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1659,49 +1765,110 @@ mod tests {
     }
 
     #[test]
-    fn conditions_ptt_pcm_trims_pop_normalizes_quiet_speech_and_guards_silence_and_loud() {
+    fn conditions_ptt_pcm_click_immune_rms_and_soft_limiter_and_silence_guard() {
         let sr = 16_000u32;
-        let pop_samples = (sr as usize * 250) / 1000; // 4000 samples (0..250 ms)
-        let speech_samples = sr as usize; // 1.0 s of speech after pop
+        let total_samples = (sr as usize * 25) / 10; // 2.5 s = 40,000 samples
 
-        // 1. Startup pop (32767) in 0..250 ms + peak=200 sine wave -> trims pop, boosts 32x to ~6400
-        let mut quiet = Vec::with_capacity(pop_samples + speech_samples);
-        quiet.resize(pop_samples, 0);
-        quiet[100] = 32_767;
-        quiet[200] = -32_767;
-        for i in 0..speech_samples {
-            let s = (2.0 * PI * 440.0 * (i as f64) / f64::from(sr)).sin() * 200.0;
-            quiet.push(s.round() as i16);
+        // 1. Synthetic 2.5 s buffer:
+        //    - 32767 startup pop in 0..200 ms
+        //    - quiet arm's-length speech (peak=220, rms ~ 45..60) in 0.5s..1.8s
+        //    - stray 10 ms mid-utterance click (16700) at 1.0s
+        //    - 16800 key-release click in final 100 ms
+        let mut buf = vec![0i16; total_samples];
+        buf[500] = 32_767;
+        buf[600] = -32_767;
+
+        let speech_start = sr as usize / 2; // 0.5 s
+        let speech_end = (sr as usize * 18) / 10; // 1.8 s
+        for (i, sample) in buf[speech_start..speech_end].iter_mut().enumerate() {
+            // Realistic quiet arm's-length speech: ~45 RMS with occasional peaks up to ~220
+            let carrier = (2.0 * PI * 320.0 * (i as f64) / f64::from(sr)).sin();
+            let amp = if i % 400 < 20 { 220.0 } else { 64.0 };
+            *sample = (carrier * amp).round() as i16;
         }
-        let (out_quiet, rep_quiet) = condition_ptt_pcm_with_report(&quiet, sr, 250);
-        assert_eq!(rep_quiet.trimmed_samples, pop_samples);
-        assert_eq!(out_quiet.len(), speech_samples);
-        assert_eq!(out_quiet[0], 0, "10 ms fade-in must start at 0");
-        assert!((rep_quiet.gain - 32.0).abs() < 1e-6);
+        // Stray 10 ms (160 samples) mid-utterance zero-mean mechanical click at 1.0 s
+        let click_start = sr as usize;
+        for (i, sample) in buf[click_start..click_start + 160].iter_mut().enumerate() {
+            *sample = if i % 2 == 0 { 16_700 } else { -16_700 };
+        }
+        // Key-release click in final 100 ms (after 2.4 s)
+        buf[total_samples - 800] = 16_800;
+        buf[total_samples - 799] = -16_800;
+
+        let (out, rep) = condition_ptt_pcm_with_report(&buf, sr, 250, 120);
+        assert_eq!(rep.trimmed_start_samples, 4_000);
+        assert_eq!(rep.trimmed_end_samples, 1_920);
+        assert_eq!(out.len(), total_samples - 4_000 - 1_920);
+        assert_eq!(out[0], 0, "10 ms fade-in starts at 0");
+        assert_eq!(out[out.len() - 1], 0, "10 ms fade-out ends at 0");
         assert!(
-            (6350..=6450).contains(&rep_quiet.peak_after),
-            "expected ~6400 peak after 32x boost, got {}",
-            rep_quiet.peak_after
+            rep.gain >= 20.0,
+            "stray 10ms click must NOT starve speech gain (got {:.1}x, rms_ref={:.1})",
+            rep.gain,
+            rep.rms_ref
+        );
+        assert!(
+            rep.peak_after <= 32_000,
+            "soft limiter must keep stray click <= 32000 without wrap (got {})",
+            rep.peak_after
         );
 
-        // 2. Dead-room noise (peak=40) must NOT be amplified (gain == 1.0)
-        let mut silent = vec![0i16; pop_samples + speech_samples];
-        for (i, s) in silent[pop_samples..].iter_mut().enumerate() {
-            *s = if i % 2 == 0 { 40 } else { -40 };
+        // 2. Silence guard: pure low-level noise (peak=35, rms~6) stays at gain == 1.0
+        let mut quiet_noise = vec![0i16; total_samples];
+        for (i, sample) in quiet_noise.iter_mut().enumerate() {
+            *sample = if i % 40 == 0 {
+                35
+            } else if i % 40 == 20 {
+                -35
+            } else if i % 2 == 0 {
+                4
+            } else {
+                -4
+            };
         }
-        let (_, rep_silent) = condition_ptt_pcm_with_report(&silent, sr, 250);
+        let (_, rep_silent) = condition_ptt_pcm_with_report(&quiet_noise, sr, 250, 120);
+        assert!(rep_silent.rms_ref < 15.0);
         assert_eq!(rep_silent.gain, 1.0);
-        assert!(rep_silent.peak_after <= 40);
+    }
 
-        // 3. Loud close speech (peak=25000) stays unclipped (gain == 1.0)
-        let mut loud = vec![0i16; pop_samples + speech_samples];
-        for (i, s) in loud[pop_samples..].iter_mut().enumerate() {
-            let v = (2.0 * PI * 300.0 * (i as f64) / f64::from(sr)).sin() * 25_000.0;
-            *s = v.round() as i16;
-        }
-        let (out_loud, rep_loud) = condition_ptt_pcm_with_report(&loud, sr, 250);
-        assert_eq!(rep_loud.gain, 1.0);
-        assert!(rep_loud.peak_after <= 25_000);
-        assert!(!out_loud.iter().any(|&s| s == i16::MAX || s == i16::MIN));
+    #[test]
+    fn soft_limiter_preserves_knee_and_bounds_huge_values() {
+        assert_eq!(soft_limit_i16(26_000.0), 26_000);
+        assert_eq!(soft_limit_i16(-26_000.0), -26_000);
+        assert_eq!(soft_limit_i16(12_345.0), 12_345);
+
+        let pos_huge = soft_limit_i16(200_000.0);
+        assert!(pos_huge > 26_000 && pos_huge < 32_000);
+        let neg_huge = soft_limit_i16(-200_000.0);
+        assert!(neg_huge < -26_000 && neg_huge > -32_000);
+        assert_eq!(pos_huge, -neg_huge);
+    }
+
+    #[test]
+    fn alsa_busy_predicate_and_stderr_formatting() {
+        assert!(is_alsa_busy_error(
+            "aplay: main:831: audio open error: Device or resource busy"
+        ));
+        assert!(is_alsa_busy_error(
+            "aplay: main:831: audio open error: Permission denied"
+        ));
+        assert!(!is_alsa_busy_error(
+            "aplay: set_params:1349: Sample format non available"
+        ));
+
+        let msg = format_aplay_failure(
+            None,
+            "aplay: main:831: audio open error: Device or resource busy\n",
+            Some("Broken pipe (os error 32)"),
+        );
+        assert!(msg.contains("Device or resource busy"));
+        assert!(!msg.contains("Broken pipe"));
+
+        let non_retry = format_aplay_failure(
+            None,
+            "aplay: set_params:1349: Channels count non available\n",
+            Some("Broken pipe (os error 32)"),
+        );
+        assert!(non_retry.contains("Channels count non available"));
     }
 }
