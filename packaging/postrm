@@ -2,8 +2,9 @@
 set -e
 
 cleanup_pipewire_dropin() {
-    rm -f /etc/pipewire/pipewire.conf.d/10-clawzero-socket.conf
-    rmdir --ignore-fail-on-non-empty /etc/pipewire/pipewire.conf.d /etc/pipewire 2>/dev/null || true
+    if [ -d /etc/pipewire/pipewire.conf.d ]; then
+        (cd /etc/pipewire/pipewire.conf.d && [ -L 10-clawzero-socket.conf ] && unlink 10-clawzero-socket.conf) || true
+    fi
     if command -v systemctl >/dev/null 2>&1 && [ -d "/run/user" ]; then
         for user_dir in /run/user/*; do
             [ -d "$user_dir" ] || continue
