@@ -2,6 +2,37 @@
 
 All notable changes to **ClawZero** are documented in this file.
 
+## [0.3.0] - 2027-01-01
+
+Major feature release adding companion `operator` two-way chat, Push-to-Talk (`Hold Space`) voice prompts with spoken TTS replies, PipeWire-first ES8389 audio with zero-touch `.deb` shared socket packaging, onboard 9-axis IMU & Grove I2C telemetry (`sensors.read`), multi-gateway profiles, and daily-driver polish.
+
+### Added
+- **Companion `operator` WebSocket & Two-Way Chat (`CZ-17`, `CZ-17.1`):**
+  - Lightweight companion `role: "operator"` WebSocket (`openclaw-linux`, `backend`, least-privilege scopes `operator.read`, `operator.write`, `operator.talk`) sharing the Ed25519 device identity and persisting `operator_device_token` separately from the `node` token.
+  - Subscribes via `sessions.messages.subscribe` and dispatches prompts via `chat.send`, streaming live assistant replies back into `4:Msgs` (with empty `replace: true` delta protection and `(runId, seq)` deduplication).
+  - Compose prompts directly in `4:Msgs` or over SSH via `--send <MESSAGE>`.
+- **Push-to-Talk (PTT) Voice Prompts & Spoken Replies (`CZ-18`, `CZ-18.1`, `CZ-18.2`):**
+  - **Hold `Space`** in `4:Msgs` (outside compose mode) to record from the ES8389 microphone; release to transcribe via OpenAI-compatible STT (`voice.stt_url`, e.g., self-hosted Speaches / Faster-Whisper), show the transcript in `4:Msgs`, and send it via `chat.send`.
+  - Pure-Rust ES8389 audio conditioning: configurable startup pop trim (`ptt_trim_start_ms`, default `250 ms`), `Space` key-release tail trim (`ptt_trim_end_ms`, default `120 ms`), DC offset removal, 10 ms edge fades, click-immune 20 ms frame 95th-percentile RMS normalization with silence guard and C1 soft limiter, `< 350 ms` short-tap guard, and `Esc` cancellation.
+  - Spoken assistant replies via OpenClaw Gateway `tts.speak` (or optional direct `voice.tts_url` OpenAI-compatible `/v1/audio/speech` override): always spoken for voice prompts when Speaker is enabled, and opt-in for typed prompts via the persisted `Speak typed` (`voice.tts_for_typed_prompts`) toggle in `3:Caps` / `--set-tts-typed`.
+  - `650 ms` ES8389 DAC unmute lead-in silence padding (`voice.tts_lead_in_ms`) and `<= 50 ms` `Esc` / new-PTT barge-in cancellation, plus `--speak`, `--ptt-start`, `--ptt-stop`, `--ptt-cancel`, `--tts-stop`, and `--set-tts-typed` CLI flags.
+- **PipeWire-First Audio & Zero-Touch `.deb` Packaging (`CZ-18.3`):**
+  - Dynamic per-call PipeWire detection (`pw-play` / `pw-record` via `PIPEWIRE_RUNTIME_DIR=/run/pipewire-shared`) with active-channel stereo extraction (`ch0`/`ch1`) so ClawZero coexists cleanly with `M5CardputerZero-APPLaunch` without I2S clock distortion or contention.
+  - Automatic transparent fallback to direct ALSA (`aplay` / `arecord` on `plughw:CARD=ES8389Audio,DEV=0`) with bounded `Device or resource busy` (`EBUSY`) retry/backoff on headless or non-PipeWire setups.
+  - Zero-touch `.deb` packaging installs `/usr/lib/tmpfiles.d/clawzero-pipewire.conf` and `/usr/share/pipewire/pipewire.conf.d/10-clawzero-socket.conf` and reloads active desktop PipeWire user sessions in `postinst`.
+- **Onboard 9-Axis IMU & Grove I2C Telemetry (`CZ-16`):**
+  - Opt-in `sensors.read` command (`caps: ["sensors"]`) reading Linux IIO `bmi270` (accel, gyro, die temp, derived pitch/roll) and `bmm150` (magnetometer µT) dynamically by device name, plus non-destructive RAII-guarded Grove I2C (`/dev/i2c-1`) support for Unit ENV III (`SHT30` 0x44 temp/humidity + `QMP6988` 0x70 pressure) with 250 ms cold-settle retry.
+  - Added `Sensors` toggle in `3:Caps` and `--read-sensors` CLI flag.
+- **Daily-Driver Polish (`CZ-15`):**
+  - Atomic (`0600`) persistence of the 25-entry `4:Msgs` ring buffer (`notifications.json`) preserving monotonic IDs and `Incoming`/`Outgoing` direction across restarts.
+  - Up to 3 saved Gateway profiles (`profiles` / `active_profile`) with automatic single-gateway migration, `2:Conn` profile switching, and `--profiles` / `--switch-profile` / `--delete-profile` CLI flags.
+  - Enriched `1:Stat` diagnostics (active profile, Wi-Fi RSSI dBm, daemon RSS MB, expansion cap, last-command age) and compact `H` / `?` keymap cheat-sheet overlay.
+
+### Fixed
+- **UI Startup Flash (`CZ-18.2`):** Eliminated the ~1-second `"Daemon Unreachable"` flash on UI launch by awaiting an immediate initial IPC `GetStatus` poll before rendering the first frame.
+- **Systemd `ConfigurationDirectoryMode` Warning:** Aligned `clawzero-daemon.service` to `ConfigurationDirectoryMode=0700` (matching `/etc/clawzero` on upgraded systems and `StateDirectoryMode=0700`), silencing the mode mismatch warning on daemon restarts with zero `chmod` in `postinst`.
+- **GitHub Actions Node.js 24 Upgrade:** Upgraded workflow actions (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`) to native Node.js 24 releases to eliminate Node 20 deprecation warnings.
+
 ## [0.2.0] - 2026-12-30
 
 Feature release adding OpenClaw `system.notify` notifications (`4:Msgs`), richer IMX219 camera controls (`camera.list` + persisted resolution/quality/rotation), opt-in direct-ALSA audio (`audio.record`, `audio.play`, and notification chimes on ES8389Audio), and non-destructive Cap LoRa-1262 expansion awareness + opt-in GNSS `location.get`.

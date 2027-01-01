@@ -1,12 +1,12 @@
 {
   "package_name": "clawzero",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "app_name": "ClawZero",
   "bin_name": "clawzero-ui",
   "description": "OpenClaw companion node daemon and 320x170 Launcher UI for M5Stack Cardputer Zero",
   "store": {
     "summary": "OpenClaw companion node and 4-tab 320x170 Launcher UI for Cardputer Zero",
-    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node (~4 MB RAM). It bundles a non-root background systemd daemon (device.info, device.status, system.notify, and opt-in IMX219 camera.snap/list, ES8389 ALSA audio.record/play + chimes, and Cap LoRa-1262 GNSS location.get) with a crisp 4-tab 320x170 Launcher UI for status, QR/mDNS/manual pairing, scrollable capability controls, and incoming notifications.",
+    "description": "ClawZero turns the M5Stack Cardputer Zero into a lightweight, always-on OpenClaw companion node (~5 MB RAM). It bundles a non-root background systemd daemon (device.info, device.status, system.notify, companion operator two-way chat & Push-to-Talk voice prompts with spoken TTS replies, PipeWire-first ES8389 audio with ALSA fallback, and opt-in IMX219 camera.snap/list, audio.record/play, BMI270/BMM150 IMU & Grove I2C sensors.read, and Cap LoRa-1262 GNSS location.get) with a crisp 4-tab 320x170 Launcher UI.",
     "categories": [
       "Hardware & IoT",
       "System Tools"
@@ -28,7 +28,7 @@
     "permissions": {
       "camera": true,
       "microphone": true,
-      "imu": false,
+      "imu": true,
       "network": true,
       "additional_hardware": true,
       "background_service": true,

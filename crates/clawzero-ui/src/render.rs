@@ -1579,7 +1579,7 @@ mod tests {
         state.apply_notifications(vec![clawzero_common::ipc::NotificationEntry {
             id: 1,
             title: "Deploy Succeeded".to_string(),
-            body: "Release v0.2.0 deployed cleanly to production.".to_string(),
+            body: "Release v0.3.0 deployed cleanly to production.".to_string(),
             priority: NotificationPriority::TimeSensitive,
             delivery: clawzero_common::ipc::NotificationDelivery::Overlay,
             timestamp_secs: 1_700_000_000,
