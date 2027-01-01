@@ -2,6 +2,15 @@
 
 All notable changes to **ClawZero** are documented in this file.
 
+## [0.3.1] - 2027-01-01
+
+CardputerZero AppStore packaging compliance fix for the PipeWire shared-socket drop-in.
+
+### Fixed
+- **Store-Compliant PipeWire Drop-In Path (`packaging/`):**
+  - Relocated the packaged PipeWire drop-in from `/usr/share/pipewire/pipewire.conf.d/10-clawzero-socket.conf` to `/usr/share/clawzero/pipewire/10-clawzero-socket.conf` (`0644`) so every static path under `/usr/share/` starts with `clawzero` per `dev.cardputer.cc` policy.
+  - Updated `postinst` to symlink `/usr/share/clawzero/pipewire/10-clawzero-socket.conf` into `/etc/pipewire/pipewire.conf.d/10-clawzero-socket.conf` before restarting active user PipeWire sessions, and updated `postrm` (`remove|purge`) to remove the symlink, prune empty `/etc/pipewire` directories safely, and `try-restart` user PipeWire sessions.
+
 ## [0.3.0] - 2027-01-01
 
 Major feature release adding companion `operator` two-way chat, Push-to-Talk (`Hold Space`) voice prompts with spoken TTS replies, PipeWire-first ES8389 audio with zero-touch `.deb` shared socket packaging, onboard 9-axis IMU & Grove I2C telemetry (`sensors.read`), multi-gateway profiles, and daily-driver polish.

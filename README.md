@@ -94,14 +94,14 @@ openclaw qr --url wss://<your-gateway-host>
 
 ## Installation on Cardputer Zero
 
-Download `clawzero_0.3.0-1_arm64.deb` (and verify against `SHA256SUMS.txt`) from GitHub Releases or the CardputerZero AppStore, copy it to your Cardputer Zero, and install:
+Download `clawzero_0.3.1-1_arm64.deb` (and verify against `SHA256SUMS.txt`) from GitHub Releases or the CardputerZero AppStore, copy it to your Cardputer Zero, and install:
 
 ```bash
-scp clawzero_0.3.0-1_arm64.deb <user>@<device-ip>:/tmp/
-ssh <user>@<device-ip> "sudo dpkg -i /tmp/clawzero_0.3.0-1_arm64.deb"
+scp clawzero_0.3.1-1_arm64.deb <user>@<device-ip>:/tmp/
+ssh <user>@<device-ip> "sudo dpkg -i /tmp/clawzero_0.3.1-1_arm64.deb"
 ```
 
-> **Zero-Touch PipeWire Audio:** The `.deb` automatically installs `/usr/lib/tmpfiles.d/clawzero-pipewire.conf` and `/usr/share/pipewire/pipewire.conf.d/10-clawzero-socket.conf` so `clawzero-daemon` shares `/run/pipewire-shared` with desktop PipeWire (`M5CardputerZero-APPLaunch`) out of the box, while transparently falling back to direct ALSA (`plughw:CARD=ES8389Audio,DEV=0`) on headless setups.
+> **Zero-Touch PipeWire Audio:** The `.deb` automatically installs `/usr/lib/tmpfiles.d/clawzero-pipewire.conf` and `/usr/share/clawzero/pipewire/10-clawzero-socket.conf` (symlinked into `/etc/pipewire/pipewire.conf.d/10-clawzero-socket.conf` on install and cleaned up on remove/purge) so `clawzero-daemon` shares `/run/pipewire-shared` with desktop PipeWire (`M5CardputerZero-APPLaunch`) out of the box, while transparently falling back to direct ALSA (`plughw:CARD=ES8389Audio,DEV=0`) on headless setups.
 
 Verify the daemon service and IPC socket:
 

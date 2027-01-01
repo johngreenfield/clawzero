@@ -11,6 +11,11 @@ for grp in video i2c input audio render gpio dialout; do
     fi
 done
 
+if [ -f "/usr/share/clawzero/pipewire/10-clawzero-socket.conf" ]; then
+    install -d -m 0755 /etc/pipewire/pipewire.conf.d
+    ln -sf /usr/share/clawzero/pipewire/10-clawzero-socket.conf /etc/pipewire/pipewire.conf.d/10-clawzero-socket.conf
+fi
+
 if command -v systemd-tmpfiles >/dev/null 2>&1 && [ -f "/usr/lib/tmpfiles.d/clawzero-pipewire.conf" ]; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/clawzero-pipewire.conf || true
 fi

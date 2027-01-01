@@ -1,8 +1,24 @@
 #!/bin/sh
 set -e
 
+cleanup_pipewire_dropin() {
+    rm -f /etc/pipewire/pipewire.conf.d/10-clawzero-socket.conf
+    rmdir --ignore-fail-on-non-empty /etc/pipewire/pipewire.conf.d /etc/pipewire 2>/dev/null || true
+    if command -v systemctl >/dev/null 2>&1 && [ -d "/run/user" ]; then
+        for user_dir in /run/user/*; do
+            [ -d "$user_dir" ] || continue
+            uid="$(basename "$user_dir")"
+            case "$uid" in
+                0|*[!0-9]*) continue ;;
+            esac
+            systemctl --machine="${uid}@.host" --user try-restart pipewire.service pipewire-pulse.service wireplumber.service 2>/dev/null || true
+        done
+    fi
+}
+
 case "$1" in
     purge)
+        cleanup_pipewire_dropin
         if command -v systemctl >/dev/null 2>&1; then
             systemctl stop clawzero-daemon.service || true
             systemctl disable clawzero-daemon.service || true
@@ -17,7 +33,13 @@ case "$1" in
             rmdir /var/lib/clawzero 2>/dev/null || true
         fi
         ;;
-    remove|upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
+    remove)
+        cleanup_pipewire_dropin
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
         if command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload || true
         fi

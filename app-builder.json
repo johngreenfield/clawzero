@@ -1,6 +1,6 @@
 {
   "package_name": "clawzero",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "app_name": "ClawZero",
   "bin_name": "clawzero-ui",
   "description": "OpenClaw companion node daemon and 320x170 Launcher UI for M5Stack Cardputer Zero",
